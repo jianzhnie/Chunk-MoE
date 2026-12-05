@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 
-class _SynchronousAllToAll(torch.autograd.Function):
+class SynchronousAllToAll(torch.autograd.Function):
     """Apply a ragged exchange and its inverse on backends without async support."""
 
     @staticmethod
@@ -43,11 +43,11 @@ class _SynchronousAllToAll(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):
         """Exchange gradients in the inverse direction."""
-        grad_input = _SynchronousAllToAll.apply(grad_output, ctx.recv_counts, ctx.send_counts, ctx.group)
+        grad_input = SynchronousAllToAll.apply(grad_output, ctx.recv_counts, ctx.send_counts, ctx.group)
         return grad_input, None, None, None
 
 
-class _AsyncAllToAllStart(torch.autograd.Function):
+class AsyncAllToAllStart(torch.autograd.Function):
     """Launch an exchange and finish its inverse before input gradients propagate."""
 
     @staticmethod
@@ -77,7 +77,7 @@ class _AsyncAllToAllStart(torch.autograd.Function):
         return None, None, None, None
 
 
-class _AsyncAllToAllEnd(torch.autograd.Function):
+class AsyncAllToAllEnd(torch.autograd.Function):
     """Wait for forward communication and launch its inverse during backward."""
 
     @staticmethod
@@ -142,19 +142,19 @@ def launch_exchange(
         return PendingExchange(inputs, inputs, input_splits, output_splits)
     pending = PendingExchange(inputs, inputs, input_splits, output_splits)
     if dist.get_backend(group) in ("nccl", "hccl"):
-        comm, output = _AsyncAllToAllStart.apply(inputs, group, output_splits, input_splits)
+        comm, output = AsyncAllToAllStart.apply(inputs, group, output_splits, input_splits)
         pending.comm = comm
         pending.output = output
         pending.send_buffer = comm[0][1]
     else:
-        pending.output = _SynchronousAllToAll.apply(inputs, input_splits, output_splits, group)
+        pending.output = SynchronousAllToAll.apply(inputs, input_splits, output_splits, group)
     return pending
 
 
 def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tensor:
     """Wait at the consumer and attach the inverse exchange to autograd."""
     if exchange.comm is not None:
-        output = _AsyncAllToAllEnd.apply(
+        output = AsyncAllToAllEnd.apply(
             exchange.comm,
             exchange.inputs,
             exchange.output,

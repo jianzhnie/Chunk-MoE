@@ -38,11 +38,11 @@ class ChunkPlan:
     metadata: List[ChunkMetadata]
 
 
-def _group_size(group: Optional[Any]) -> int:
+def ep_group_size(group: Optional[Any]) -> int:
     return 1 if group is None else dist.get_world_size(group=group)
 
 
-def _group_rank(group: Optional[Any]) -> int:
+def ep_group_rank(group: Optional[Any]) -> int:
     return 0 if group is None else dist.get_rank(group=group)
 
 
@@ -68,14 +68,14 @@ def chunk_ranges(token_count: int, num_chunks: int, chunk_size: int) -> List[Tup
     return [(0, token_count)]
 
 
-def _align_ranges(
+def align_chunk_ranges(
     ranges: List[Tuple[int, int]],
     token_count: int,
     chunk_size: int,
     device: torch.device,
     ep_group: Optional[Any],
 ) -> List[Tuple[int, int]]:
-    if chunk_size <= 0 or _group_size(ep_group) == 1:
+    if chunk_size <= 0 or ep_group_size(ep_group) == 1:
         return ranges
     count = torch.tensor([len(ranges)], dtype=torch.int64, device=device)
     dist.all_reduce(count, op=dist.ReduceOp.MAX, group=ep_group)
@@ -83,8 +83,8 @@ def _align_ranges(
     return ranges
 
 
-def _exchange_counts(counts: torch.Tensor, ep_group: Optional[Any]) -> torch.Tensor:
-    ep_size = _group_size(ep_group)
+def exchange_expert_counts(counts: torch.Tensor, ep_group: Optional[Any]) -> torch.Tensor:
+    ep_size = ep_group_size(ep_group)
     if ep_size == 1:
         return counts.unsqueeze(1)
     flat_counts = counts.reshape(-1)
@@ -107,15 +107,15 @@ def prepare_chunk_plan(
     flat_indices = topk_indices.reshape(-1, topk_indices.shape[-1])
     token_count = flat_indices.shape[0]
     ranges = chunk_ranges(token_count, num_chunks, chunk_size)
-    ranges = _align_ranges(ranges, token_count, chunk_size, topk_indices.device, ep_group)
-    ep_size = _group_size(ep_group)
-    ep_rank = _group_rank(ep_group)
+    ranges = align_chunk_ranges(ranges, token_count, chunk_size, topk_indices.device, ep_group)
+    ep_size = ep_group_size(ep_group)
+    ep_rank = ep_group_rank(ep_group)
     global_expert_count = local_expert_count * ep_size
     expert_offset = ep_rank * local_expert_count
     local_counts = torch.stack(
         [torch.bincount(flat_indices[start:end].reshape(-1), minlength=global_expert_count) for start, end in ranges]
     )
-    received_counts = _exchange_counts(local_counts, ep_group)
+    received_counts = exchange_expert_counts(local_counts, ep_group)
     send_counts = local_counts.reshape(len(ranges), ep_size, local_expert_count).sum(dim=-1)
     local_received = received_counts[..., expert_offset : expert_offset + local_expert_count]
     receive_counts = local_received.sum(dim=-1)

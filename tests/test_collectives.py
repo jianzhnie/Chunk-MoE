@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from chunk_moe.collectives import _AsyncAllToAllEnd, _AsyncAllToAllStart
+from chunk_moe.collectives import AsyncAllToAllEnd, AsyncAllToAllStart
 
 
 def test_backward_launches_before_matching_wait_and_releases_buffer():
@@ -35,8 +35,8 @@ def test_backward_launches_before_matching_wait_and_releases_buffer():
         return work
 
     with patch("chunk_moe.collectives.dist.all_to_all_single", side_effect=exchange):
-        comm, output = _AsyncAllToAllStart.apply(states, object(), [1, 2], [2, 1])
-        actual = _AsyncAllToAllEnd.apply(comm, states, output, object(), [1, 2], [2, 1])
+        comm, output = AsyncAllToAllStart.apply(states, object(), [1, 2], [2, 1])
+        actual = AsyncAllToAllEnd.apply(comm, states, output, object(), [1, 2], [2, 1])
         actual.sum().backward()
 
     torch.testing.assert_close(actual, states)
