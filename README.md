@@ -1,5 +1,7 @@
 # Chunk-MoE
 
+**English** | [中文](README.zh.md)
+
 Chunk-MoE is a small PyTorch library for pipelined token-chunk execution in expert-parallel Mixture-of-Experts (MoE) layers. It schedules dispatch and combine AllToAll exchanges around adjacent chunks' expert computation and preserves whole-batch routing semantics.
 
 This repository contains only the MoE-layer algorithm. It does not include a trainer, datasets, model definitions, or a distributed training launcher.
