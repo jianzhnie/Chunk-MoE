@@ -64,23 +64,23 @@ def main():
         indices = (torch.arange(token_count * 2).reshape(token_count, 2) % 4).to(device)
         upstream = torch.randn(token_count, 8, generator=generator).to(device=device, dtype=dtype)
 
-        def run(**options):
+        def run(input_states=hidden, selected_indices=indices, **options):
             def router_fn(states):
-                weights = (states @ router_weight.t()).softmax(-1).gather(1, indices)
-                return indices, weights
+                weights = (states @ router_weight.t()).softmax(-1).gather(1, selected_indices)
+                return selected_indices, weights
 
             output = chunk_moe_forward(
-                hidden,
+                input_states,
                 router_fn=router_fn,
                 expert_fn=experts,
                 local_expert_count=2,
                 ep_group=dist.group.WORLD,
                 **options,
             )
-            output.backward(upstream)
-            grads = [hidden.grad.clone(), router_weight.grad.clone()]
+            output.backward(upstream[: input_states.shape[0]])
+            grads = [input_states.grad.clone(), router_weight.grad.clone()]
             grads.extend(parameter.grad.clone() for parameter in experts.parameters())
-            for parameter in [hidden, router_weight, *experts.parameters()]:
+            for parameter in [input_states, router_weight, *experts.parameters()]:
                 parameter.grad = None
             return output.detach(), grads
 
@@ -101,6 +101,38 @@ def main():
                 torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
+        invalid_indices = indices.clone()
+        if rank == 0:
+            invalid_indices[0, 0] = 4
+        try:
+            chunk_moe_forward(
+                hidden,
+                router_fn=lambda _: (invalid_indices, torch.ones_like(invalid_indices, dtype=dtype)),
+                expert_fn=experts,
+                local_expert_count=2,
+                ep_group=dist.group.WORLD,
+                chunk_size=3,
+            )
+        except ValueError as error:
+            if "expert IDs" not in str(error):
+                raise
+        else:
+            raise AssertionError("All EP ranks must reject invalid expert IDs")
+
+        local_token_count = 0 if rank == 0 else hidden.shape[0]
+        local_hidden = hidden[:local_token_count].detach().requires_grad_()
+        local_indices = indices[:local_token_count]
+        expected, expected_grads = run(local_hidden, local_indices, use_fused_permute=False)
+        for use_fused_permute in fused_options:
+            actual, actual_grads = run(
+                local_hidden,
+                local_indices,
+                chunk_size=3,
+                use_fused_permute=use_fused_permute,
+            )
+            torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
+            for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
         dist.barrier()
         if rank == 0:
             print(f"Chunk-MoE distributed numerical check passed on {device_type} with {dist.get_world_size()} ranks")

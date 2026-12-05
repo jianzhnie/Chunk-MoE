@@ -1,6 +1,6 @@
 # Chunk-MoE
 
-Chunk-MoE is a small PyTorch library for pipelined token-chunk execution in expert-parallel Mixture-of-Experts (MoE) layers. It overlaps dispatch/combine AllToAll communication with adjacent chunks' expert computation while preserving whole-batch routing semantics.
+Chunk-MoE is a small PyTorch library for pipelined token-chunk execution in expert-parallel Mixture-of-Experts (MoE) layers. It schedules dispatch and combine AllToAll exchanges around adjacent chunks' expert computation and preserves whole-batch routing semantics.
 
 This repository contains only the MoE-layer algorithm. It does not include a trainer, datasets, model definitions, or a distributed training launcher.
 
@@ -26,37 +26,39 @@ Python 3.9+ and PyTorch 2.0+ are required. No framework-specific model package i
 
 ## Minimal integration
 
-The caller owns the router and local expert implementation:
+The caller supplies the router and expert functions. This example runs locally and computes input, router, and expert gradients.
 
 ```python
+import torch
+
 from chunk_moe import chunk_moe_forward
 
-
-def router_fn(hidden_states):
-    # hidden_states: [T, H]
-    # Return topk_indices and topk_weights, both [T, K].
-    return topk_indices, topk_weights
+hidden_states = torch.randn(7, 8, requires_grad=True)
+router_weight = torch.nn.Parameter(torch.randn(4, 8))
+expert_weights = torch.nn.Parameter(torch.randn(4, 8, 8))
 
 
-def expert_fn(received_states, local_expert_indices):
-    # received_states: [R, H]
-    # local_expert_indices: zero-based IDs on this EP rank, [R]
-    # Implement grouped GEMM, packed experts, or a custom expert loop.
-    return expert_outputs  # [R, H]
+def router_fn(states):
+    scores = (states @ router_weight.T).softmax(dim=-1)
+    weights, indices = scores.topk(2, dim=-1)
+    return indices, weights
+
+
+def expert_fn(states, local_expert_indices):
+    return torch.bmm(states.unsqueeze(1), expert_weights[local_expert_indices]).squeeze(1)
 
 
 output = chunk_moe_forward(
-    hidden_states,  # [T, H] or [B, S, H]
+    hidden_states,
     router_fn=router_fn,
     expert_fn=expert_fn,
-    local_expert_count=experts_per_rank,
-    ep_group=ep_group,  # None selects local EP=1 execution
+    local_expert_count=4,
     num_chunks=2,
-    recompute=False,
 )
+output.square().mean().backward()
 ```
 
-The output has the same shape as `hidden_states`. Routing runs once on the complete local input, so chunk boundaries do not change top-k selection.
+The API accepts `[T, H]` and `[B, S, H]` inputs and returns the same shape. The router runs once on the flattened local input. For expert parallelism, pass the process group as `ep_group` and supply the experts owned by the local rank.
 
 ## Options
 
@@ -72,6 +74,8 @@ The output has the same shape as `hidden_states`. Routing runs once on the compl
 
 ## Validation
 
+Install the development dependencies with `pip install -e '.[test]'`.
+
 ```bash
 pytest -q
 
@@ -82,7 +86,7 @@ torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 CHUNK_MOE_DEVICE=npu torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 ```
 
-The checks compare whole-batch and chunked outputs, input/router/expert gradients, empty inputs and chunks, uneven chunks, invalid expert IDs, recomputation, scheduling order, and asynchronous buffer lifetime.
+Local tests compare outputs and input, router, and expert gradients against a direct whole-batch implementation. The two-rank check uses the one-chunk EP path as its reference and exercises uneven token counts, empty chunks, fixed-size alignment, recomputation, and invalid expert IDs.
 
 ## Documentation
 

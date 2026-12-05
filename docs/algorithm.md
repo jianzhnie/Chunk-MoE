@@ -8,7 +8,7 @@
 路由与本地重排 -> Dispatch A2A -> 本地专家计算 -> Combine A2A -> 输出聚合
 ```
 
-当一个 MoE 层作为整体执行时，dispatch 和 combine 都直接暴露在关键路径上。Chunk-MoE 沿 token 维切分输入，用一个 Chunk 的专家计算覆盖相邻 Chunk 的通信时间。
+当一个 MoE 层作为整体执行时，dispatch 和 combine 都直接暴露在关键路径上。Chunk-MoE 沿 token 维切分输入，在相邻 Chunk 的专家计算前发起通信，并在消费结果时等待，为计算与通信重叠提供调度机会。
 
 ## 前向流水
 
@@ -23,7 +23,7 @@ Chunk 2:             Dispatch预取 -> Expert -> Combine
 Chunk 3:                      Dispatch预取 -> Expert
 ```
 
-预取跨越 pair 边界，避免每两个 Chunk 都重新填充流水。可选重计算则使用独立 pair，防止反向重放另一个 pair 已预取的集合通信。
+预取跨越 pair 边界，避免每两个 Chunk 都重新填充流水。可选重计算则使用独立 pair，触发重计算时重放整对 Chunk，使已经发起的集合通信均到达对应的等待点。
 
 ## 路由与数值语义
 
@@ -33,7 +33,7 @@ Chunk 3:                      Dispatch预取 -> Expert
 
 ## 元数据优化
 
-所有 Chunk 的专家计数合并为一次 AllGather，并合并为一次 host 下载。每个 Chunk 的通信 splits 和接收专家 ID 在 payload 重排前预计算，避免：
+所有 Chunk 的专家计数合并为一次 AllGather，并合并为一次 host 下载。额外的计数槽位让所有 EP rank 在交换 token 前识别越界专家 ID。每个 Chunk 的通信 splits 和接收专家 ID 在 payload 重排前预计算，避免：
 
 - 每个 Chunk 单独交换专家计数；
 - 重复构造目标 rank 和直方图；
@@ -54,9 +54,9 @@ End.backward:   启动反向 A2A，不立即等待
 Start.backward: 等待完成，再回传原始输入梯度
 ```
 
-通信包同时持有 work 和实际发送 buffer。`.contiguous()` 产生的临时张量也必须存活到 `work.wait()`，不能只保留接收 buffer。
+通信包同时持有 work、实际发送 buffer 和接收 buffer。`.contiguous()` 产生的临时张量也必须存活到 `work.wait()`，不能只保留接收 buffer。
 
-Start/End 只是异步边界，不保证一定形成计算窗口。显式反向流水仍需进一步调度相邻 Chunk 的 expert backward。
+Start 节点等待逆向交换完成后才把输入梯度交给上游。实际计算窗口取决于 autograd 调度，性能收益需要通过端到端测量验证。
 
 ## 模块边界
 

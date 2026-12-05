@@ -81,7 +81,7 @@ class AsyncAllToAllStart(torch.autograd.Function):
         return ctx.comm, output
 
     @staticmethod
-    def backward(ctx: Any, grad_comm: Any, grad_output: torch.Tensor):
+    def backward(ctx: Any, grad_comm: Any, grad_output: Optional[torch.Tensor]):
         """Wait for the inverse exchange launched by the matching end node."""
         del grad_comm, grad_output
         grad_input = ctx.comm.pop().wait()
@@ -122,6 +122,7 @@ class AsyncAllToAllEnd(torch.autograd.Function):
             async_op=True,
         )
         ctx.comm.append(InFlight(work, grad_send, grad_input))
+        # The edge schedules Start.backward, which returns the gradient after waiting.
         return None, None, None, None, None
 
 

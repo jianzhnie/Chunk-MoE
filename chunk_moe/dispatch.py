@@ -117,6 +117,6 @@ def aggregate_chunk(
             dispatch.routing_weights,
         ).unsqueeze(0)
     weighted = combined_outputs * dispatch.expert_weights.unsqueeze(-1)
-    output = combined_outputs.new_zeros((token_count, hidden_size))
+    output = weighted.new_zeros((token_count, hidden_size))
     output.index_add_(0, dispatch.source_indices, weighted)
     return output.unsqueeze(0)

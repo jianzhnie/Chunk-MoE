@@ -1,8 +1,8 @@
 # 验证结果与限制
 
-以下结果来自 HyperParallel 集成验证，用于说明方法的适用范围，不是本仓库附带的训练框架或收益承诺。
+下文的性能数据来自 HyperParallel 集成验证。独立仓库的数值检查及运行方式见 [README](../README.md#validation)。
 
-## 已验证优化的覆盖情况
+## 独立仓库的实现范围
 
 | 优化点 | 独立仓库状态 |
 | --- | --- |
@@ -17,9 +17,9 @@
 | Start/End 反向异步边界 | 已实现，实验性 |
 | 异步发送/接收 buffer 生命周期 | 已实现并有测试 |
 
-通信 buffer 零拷贝、显式反向调度、跨 micro-batch FWD/BWD overlap 尚未实现，不计入上述已验证优化。
+通信 buffer 零拷贝、显式反向调度、跨 micro-batch FWD/BWD overlap 尚未实现，不计入上表。
 
-## 单节点端到端结果
+## HyperParallel 单节点端到端结果
 
 配置：Qwen3-30B-A3B 完整 48 层随机参数、单节点 8 张 Ascend NPU、BF16、DP8/FSDP2、EP8、TP1/PP1/CP1、micro-batch=1、global batch=8、grouped-GEMM、48 层全量 activation checkpoint。每种配置连续训练 12 步，耗时取第 3–12 步平均。
 

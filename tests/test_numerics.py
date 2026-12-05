@@ -198,3 +198,29 @@ def test_invalid_expert_ids_raise_value_error(bad_id):
             expert_fn=PackedExperts(),
             local_expert_count=4,
         )
+
+
+def test_generic_aggregation_uses_promoted_dtype():
+    hidden = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    weights = torch.tensor([[0.25], [0.75]], requires_grad=True)
+    indices = torch.zeros_like(weights, dtype=torch.long)
+    expert_scale = nn.Parameter(torch.tensor(2.0))
+
+    def expert_fn(states, _):
+        return (states * expert_scale).to(torch.bfloat16)
+
+    expected = expert_fn(hidden, indices.flatten()) * weights
+    actual = chunk_moe_forward(
+        hidden,
+        router_fn=lambda _: (indices, weights),
+        expert_fn=expert_fn,
+        local_expert_count=1,
+        chunk_size=1,
+    )
+    parameters = (hidden, weights, expert_scale)
+    torch.testing.assert_close(actual, expected)
+    for actual_grad, expected_grad in zip(
+        torch.autograd.grad(actual.sum(), parameters),
+        torch.autograd.grad(expected.sum(), parameters),
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad)
