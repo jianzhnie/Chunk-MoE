@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chunk-moe"
+version = "0.1.0"
+description = "Pipelined token-chunk execution for expert-parallel Mixture-of-Experts"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "Apache-2.0"}
+authors = [{name = "Chunk-MoE contributors"}]
+dependencies = ["torch>=2.0"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/jianzhnie/chunk-moe"
+Issues = "https://github.com/jianzhnie/chunk-moe/issues"
+
+[tool.setuptools.packages.find]
+include = ["chunk_moe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

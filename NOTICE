@@ -1,0 +1,8 @@
+Chunk-MoE
+Copyright 2026 Chunk-MoE contributors
+
+This product includes software developed for HyperParallel
+(https://github.com/mindspore-ai/hyper-parallel), licensed under Apache License 2.0.
+
+The pipelined scheduling design was validated in HyperParallel and was informed by
+MindSpeed-MM's Chunk-MoE implementation. See docs/algorithm.md for references.
