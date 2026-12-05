@@ -22,6 +22,7 @@ This guide applies to human contributors and AI agents. It adapts the relevant A
 ## Naming and type contracts
 
 - Use PascalCase for classes, snake_case for functions and variables, and UPPER_SNAKE_CASE for constants.
+- Do not prefix function or class names with `_` unless necessary. A leading underscore is reserved for an internal implementation that must not be called outside its defining module; it is not a default marker for helpers, callbacks, dataclasses, or autograd functions.
 - Names should expose their meaning and unit: token_count, expert_indices, receive_counts, and hidden_states are preferred to abbreviated aliases. Keep established mathematical names where they are clearer.
 - Annotate public parameters, return values, dataclass fields, and callbacks. Parameterize containers and use concrete callback signatures.
 - Use Optional and built-in generic annotations consistently with the supported Python version. Do not mix annotation styles without a reason.
