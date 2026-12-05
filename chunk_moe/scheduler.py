@@ -46,13 +46,18 @@ class _ChunkInputs:
 def _materialize(inputs: _ChunkInputs, index: int) -> ChunkDispatch:
     start, end = inputs.ranges[index]
     return prepare_dispatch(
-        inputs.hidden_states[start:end], inputs.topk_indices[start:end],
-        inputs.topk_weights[start:end], inputs.metadata[index],
+        inputs.hidden_states[start:end],
+        inputs.topk_indices[start:end],
+        inputs.topk_weights[start:end],
+        inputs.metadata[index],
     )
 
 
 def _forward_pipeline(
-    inputs: _ChunkInputs, expert_fn: ExpertFn, ep_group: Optional[Any], expert_offset: int,
+    inputs: _ChunkInputs,
+    expert_fn: ExpertFn,
+    ep_group: Optional[Any],
+    expert_offset: int,
 ) -> torch.Tensor:
     """Keep one chunk of communication lookahead across pair boundaries."""
     chunk_count = len(inputs.metadata)
@@ -70,29 +75,48 @@ def _forward_pipeline(
     outputs = []
     for index in range(chunk_count):
         combined[index] = run_experts_and_launch_combine(
-            states[index], dispatches[index], expert_fn, expert_offset, ep_group,
+            states[index],
+            dispatches[index],
+            expert_fn,
+            expert_offset,
+            ep_group,
         )
         if index + 2 < chunk_count:
             prefetch(index + 2)
         if index > 0:
             previous = index - 1
             start, end = inputs.ranges[previous]
-            outputs.append(aggregate_chunk(
-                combined[previous], dispatches[previous], end - start,
-                inputs.hidden_states.shape[-1], ep_group,
-            ))
+            outputs.append(
+                aggregate_chunk(
+                    combined[previous],
+                    dispatches[previous],
+                    end - start,
+                    inputs.hidden_states.shape[-1],
+                    ep_group,
+                )
+            )
             combined[previous] = None
             states[previous] = None
             dispatches[previous] = None
     start, end = inputs.ranges[-1]
-    outputs.append(aggregate_chunk(
-        combined[-1], dispatches[-1], end - start, inputs.hidden_states.shape[-1], ep_group,
-    ))
+    outputs.append(
+        aggregate_chunk(
+            combined[-1],
+            dispatches[-1],
+            end - start,
+            inputs.hidden_states.shape[-1],
+            ep_group,
+        )
+    )
     return torch.cat(outputs, dim=1)
 
 
 def _forward_pair(
-    inputs: _ChunkInputs, expert_fn: ExpertFn, ep_group: Optional[Any], expert_offset: int, index: int,
+    inputs: _ChunkInputs,
+    expert_fn: ExpertFn,
+    ep_group: Optional[Any],
+    expert_offset: int,
+    index: int,
 ):
     """Run an independent pair so checkpointing never replays another pair's collectives."""
     has_next = index + 1 < len(inputs.metadata)
@@ -104,35 +128,61 @@ def _forward_pair(
         following = _materialize(inputs, index + 1)
         next_states = launch_dispatch(following, ep_group)
     current_combined = run_experts_and_launch_combine(
-        current_states, current, expert_fn, expert_offset, ep_group,
+        current_states,
+        current,
+        expert_fn,
+        expert_offset,
+        ep_group,
     )
     next_combined = None
     if has_next:
         next_combined = run_experts_and_launch_combine(
-            next_states, following, expert_fn, expert_offset, ep_group,
+            next_states,
+            following,
+            expert_fn,
+            expert_offset,
+            ep_group,
         )
     start, end = inputs.ranges[index]
     current_output = aggregate_chunk(
-        current_combined, current, end - start, inputs.hidden_states.shape[-1], ep_group,
+        current_combined,
+        current,
+        end - start,
+        inputs.hidden_states.shape[-1],
+        ep_group,
     )
     next_output = None
     if has_next:
         start, end = inputs.ranges[index + 1]
         next_output = aggregate_chunk(
-            next_combined, following, end - start, inputs.hidden_states.shape[-1], ep_group,
+            next_combined,
+            following,
+            end - start,
+            inputs.hidden_states.shape[-1],
+            ep_group,
         )
     return current_output, next_output
 
 
 def _run_forward(
-    inputs: _ChunkInputs, expert_fn: ExpertFn, ep_group: Optional[Any], expert_offset: int, recompute: bool,
+    inputs: _ChunkInputs,
+    expert_fn: ExpertFn,
+    ep_group: Optional[Any],
+    expert_offset: int,
+    recompute: bool,
 ) -> torch.Tensor:
     if not recompute:
         return _forward_pipeline(inputs, expert_fn, ep_group, expert_offset)
     outputs = []
     for index in range(0, len(inputs.metadata), 2):
         current, following = checkpoint(
-            _forward_pair, inputs, expert_fn, ep_group, expert_offset, index, use_reentrant=False,
+            _forward_pair,
+            inputs,
+            expert_fn,
+            ep_group,
+            expert_offset,
+            index,
+            use_reentrant=False,
         )
         outputs.append(current)
         if following is not None:
@@ -182,7 +232,6 @@ def chunk_moe_forward(
     topk_indices, topk_weights = router_fn(flat_states)
     if topk_indices.shape != topk_weights.shape or topk_indices.shape[0] != flat_states.shape[0]:
         raise ValueError("router_fn must return topk_indices and topk_weights with matching [T, K] shapes")
-    ep_size = 1 if ep_group is None else dist.get_world_size(group=ep_group)
     ep_rank = 0 if ep_group is None else dist.get_rank(group=ep_group)
     plan = prepare_chunk_plan(topk_indices, local_expert_count, ep_group, num_chunks, chunk_size)
     inputs = _ChunkInputs(flat_states, topk_indices, topk_weights, plan.ranges, plan.metadata)

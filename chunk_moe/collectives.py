@@ -15,7 +15,7 @@
 """Differentiable AllToAll with explicit asynchronous lifetime management."""
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -32,8 +32,11 @@ class _SynchronousAllToAll(torch.autograd.Function):
         ctx.group = group
         output = inputs.new_empty((sum(recv_counts),) + tuple(inputs.shape[1:]))
         dist.all_to_all_single(
-            output, inputs.contiguous(), output_split_sizes=recv_counts,
-            input_split_sizes=send_counts, group=group,
+            output,
+            inputs.contiguous(),
+            output_split_sizes=recv_counts,
+            input_split_sizes=send_counts,
+            group=group,
         )
         return output
 
@@ -53,8 +56,12 @@ class _AsyncAllToAllStart(torch.autograd.Function):
         send = inputs.contiguous()
         output = inputs.new_empty((sum(output_splits),) + tuple(inputs.shape[1:]))
         work = dist.all_to_all_single(
-            output, send, output_split_sizes=output_splits,
-            input_split_sizes=input_splits, group=group, async_op=True,
+            output,
+            send,
+            output_split_sizes=output_splits,
+            input_split_sizes=input_splits,
+            group=group,
+            async_op=True,
         )
         ctx.comm = [(work, send)]
         return ctx.comm, output
@@ -75,8 +82,13 @@ class _AsyncAllToAllEnd(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: Any, comm: list, inputs: torch.Tensor, output: torch.Tensor, group: Any,
-        output_splits: List[int], input_splits: List[int],
+        ctx: Any,
+        comm: list,
+        inputs: torch.Tensor,
+        output: torch.Tensor,
+        group: Any,
+        output_splits: List[int],
+        input_splits: List[int],
     ):
         """Complete the forward exchange before exposing its output."""
         del inputs
@@ -96,8 +108,12 @@ class _AsyncAllToAllEnd(torch.autograd.Function):
         grad_send = grad_output.contiguous()
         grad_input = grad_output.new_empty((sum(ctx.output_splits),) + tuple(grad_output.shape[1:]))
         work = dist.all_to_all_single(
-            grad_input, grad_send, output_split_sizes=ctx.output_splits,
-            input_split_sizes=ctx.input_splits, group=ctx.group, async_op=True,
+            grad_input,
+            grad_send,
+            output_split_sizes=ctx.output_splits,
+            input_split_sizes=ctx.input_splits,
+            group=ctx.group,
+            async_op=True,
         )
         ctx.comm.append((work, grad_send))
         return None, grad_input, grad_output, None, None, None
@@ -116,7 +132,10 @@ class PendingExchange:
 
 
 def launch_exchange(
-    inputs: torch.Tensor, output_splits: List[int], input_splits: List[int], group: Optional[Any],
+    inputs: torch.Tensor,
+    output_splits: List[int],
+    input_splits: List[int],
+    group: Optional[Any],
 ) -> PendingExchange:
     """Launch an asynchronous exchange on NCCL/HCCL and a synchronous one elsewhere."""
     if group is None or dist.get_world_size(group=group) == 1:
@@ -136,8 +155,12 @@ def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tens
     """Wait at the consumer and attach the inverse exchange to autograd."""
     if exchange.comm is not None:
         output = _AsyncAllToAllEnd.apply(
-            exchange.comm, exchange.inputs, exchange.output, group,
-            exchange.receive_counts, exchange.send_counts,
+            exchange.comm,
+            exchange.inputs,
+            exchange.output,
+            group,
+            exchange.receive_counts,
+            exchange.send_counts,
         )
         exchange.comm = None
         exchange.send_buffer = None

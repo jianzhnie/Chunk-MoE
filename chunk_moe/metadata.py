@@ -69,7 +69,10 @@ def chunk_ranges(token_count: int, num_chunks: int, chunk_size: int) -> List[Tup
 
 
 def _align_ranges(
-    ranges: List[Tuple[int, int]], token_count: int, chunk_size: int, device: torch.device,
+    ranges: List[Tuple[int, int]],
+    token_count: int,
+    chunk_size: int,
+    device: torch.device,
     ep_group: Optional[Any],
 ) -> List[Tuple[int, int]]:
     if chunk_size <= 0 or _group_size(ep_group) == 1:
@@ -109,32 +112,35 @@ def prepare_chunk_plan(
     ep_rank = _group_rank(ep_group)
     global_expert_count = local_expert_count * ep_size
     expert_offset = ep_rank * local_expert_count
-    local_counts = torch.stack([
-        torch.bincount(flat_indices[start:end].reshape(-1), minlength=global_expert_count)
-        for start, end in ranges
-    ])
+    local_counts = torch.stack(
+        [torch.bincount(flat_indices[start:end].reshape(-1), minlength=global_expert_count) for start, end in ranges]
+    )
     received_counts = _exchange_counts(local_counts, ep_group)
     send_counts = local_counts.reshape(len(ranges), ep_size, local_expert_count).sum(dim=-1)
-    local_received = received_counts[..., expert_offset:expert_offset + local_expert_count]
+    local_received = received_counts[..., expert_offset : expert_offset + local_expert_count]
     receive_counts = local_received.sum(dim=-1)
     counts_host = torch.cat((send_counts.reshape(-1), receive_counts.reshape(-1))).tolist()
     receive_offset = len(ranges) * ep_size
     local_expert_ids = torch.arange(
-        expert_offset, expert_offset + local_expert_count,
-        dtype=flat_indices.dtype, device=flat_indices.device,
+        expert_offset,
+        expert_offset + local_expert_count,
+        dtype=flat_indices.dtype,
+        device=flat_indices.device,
     )
     peer_expert_ids = local_expert_ids.repeat(ep_size)
     metadata = []
     for index in range(len(ranges)):
-        receive_splits = counts_host[receive_offset + index * ep_size:receive_offset + (index + 1) * ep_size]
+        receive_splits = counts_host[receive_offset + index * ep_size : receive_offset + (index + 1) * ep_size]
         received_indices = torch.repeat_interleave(
             peer_expert_ids,
             local_received[index].reshape(-1),
             output_size=sum(receive_splits),
         )
-        metadata.append(ChunkMetadata(
-            send_counts=counts_host[index * ep_size:(index + 1) * ep_size],
-            receive_counts=receive_splits,
-            received_expert_indices=received_indices,
-        ))
+        metadata.append(
+            ChunkMetadata(
+                send_counts=counts_host[index * ep_size : (index + 1) * ep_size],
+                receive_counts=receive_splits,
+                received_expert_indices=received_indices,
+            )
+        )
     return ChunkPlan(ranges, metadata)

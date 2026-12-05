@@ -43,6 +43,7 @@ def main():
     local_rank = int(os.environ["LOCAL_RANK"])
     if device_type == "npu":
         import torch_npu  # noqa: F401
+
         device = torch.device("npu", local_rank)
         torch.npu.set_device(device)
         backend = "hccl"
@@ -66,9 +67,14 @@ def main():
             def router_fn(states):
                 weights = (states @ router_weight.t()).softmax(-1).gather(1, indices)
                 return indices, weights
+
             output = chunk_moe_forward(
-                hidden, router_fn=router_fn, expert_fn=experts,
-                local_expert_count=2, ep_group=dist.group.WORLD, **options,
+                hidden,
+                router_fn=router_fn,
+                expert_fn=experts,
+                local_expert_count=2,
+                ep_group=dist.group.WORLD,
+                **options,
             )
             output.backward(upstream)
             grads = [hidden.grad.clone(), router_weight.grad.clone()]

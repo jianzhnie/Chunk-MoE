@@ -40,21 +40,33 @@ class PackedExperts(nn.Module):
 
 def run_case(hidden, router_weight, experts, indices, **options):
     """Run the public API with a differentiable fixed-topk router."""
+
     def router_fn(states):
         logits = states @ router_weight.t()
         weights = logits.softmax(-1).gather(1, indices)
         return indices, weights
 
     return chunk_moe_forward(
-        hidden, router_fn=router_fn, expert_fn=experts,
-        local_expert_count=experts.gate_up.shape[0], **options,
+        hidden,
+        router_fn=router_fn,
+        expert_fn=experts,
+        local_expert_count=experts.gate_up.shape[0],
+        **options,
     )
 
 
-@pytest.mark.parametrize("options", [
-    {"num_chunks": 1}, {"num_chunks": 2}, {"num_chunks": 4}, {"num_chunks": 5},
-    {"chunk_size": 3}, {"num_chunks": 2, "recompute": True}, {"num_chunks": 4, "recompute": True},
-])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"num_chunks": 1},
+        {"num_chunks": 2},
+        {"num_chunks": 4},
+        {"num_chunks": 5},
+        {"chunk_size": 3},
+        {"num_chunks": 2, "recompute": True},
+        {"num_chunks": 4, "recompute": True},
+    ],
+)
 def test_forward_backward_match_whole_batch(options):
     """Chunking must not change outputs or parameter/input/router gradients."""
     torch.manual_seed(20261205)
@@ -94,8 +106,11 @@ def test_three_dimensional_input_and_single_router_call():
         return indices, (states @ router_weight.t()).softmax(-1).gather(1, indices)
 
     output = chunk_moe_forward(
-        hidden, router_fn=router_fn, expert_fn=experts,
-        local_expert_count=4, num_chunks=2,
+        hidden,
+        router_fn=router_fn,
+        expert_fn=experts,
+        local_expert_count=4,
+        num_chunks=2,
     )
     assert output.shape == hidden.shape
     assert calls == [torch.Size((7, 8))]
@@ -119,8 +134,11 @@ def test_pipeline_prefetches_before_expert_compute():
 
     with patch("chunk_moe.scheduler.launch_dispatch", side_effect=tracked_launch):
         chunk_moe_forward(
-            hidden, router_fn=lambda _: (indices, weights), expert_fn=tracked_experts,
-            local_expert_count=4, num_chunks=4,
+            hidden,
+            router_fn=lambda _: (indices, weights),
+            expert_fn=tracked_experts,
+            local_expert_count=4,
+            num_chunks=4,
         )
     assert events[:4] == ["dispatch", "dispatch", "experts", "dispatch"]
 
@@ -131,10 +149,18 @@ def test_invalid_options_raise_value_error():
     experts = PackedExperts()
     indices = torch.zeros(3, 2, dtype=torch.long)
     weights = torch.rand(3, 2)
-    for options in ({"num_chunks": -1}, {"chunk_size": -1}, {"num_chunks": 2, "chunk_size": 3},
-                    {"num_chunks": True}, {"recompute": 1}):
+    for options in (
+        {"num_chunks": -1},
+        {"chunk_size": -1},
+        {"num_chunks": 2, "chunk_size": 3},
+        {"num_chunks": True},
+        {"recompute": 1},
+    ):
         with pytest.raises(ValueError):
             chunk_moe_forward(
-                hidden, router_fn=lambda _: (indices, weights), expert_fn=experts,
-                local_expert_count=4, **options,
+                hidden,
+                router_fn=lambda _: (indices, weights),
+                expert_fn=experts,
+                local_expert_count=4,
+                **options,
             )

@@ -45,11 +45,11 @@ def expert_fn(received_states, local_expert_indices):
 
 
 output = chunk_moe_forward(
-    hidden_states,                 # [T, H] or [B, S, H]
+    hidden_states,  # [T, H] or [B, S, H]
     router_fn=router_fn,
     expert_fn=expert_fn,
     local_expert_count=experts_per_rank,
-    ep_group=ep_group,             # None selects local EP=1 execution
+    ep_group=ep_group,  # None selects local EP=1 execution
     num_chunks=2,
     recompute=False,
 )
@@ -87,6 +87,8 @@ The checks compare whole-batch and chunked outputs, input/router/expert gradient
 - [Algorithm and implementation](docs/algorithm.md)
 - [Integration contract](docs/integration.md)
 - [Measured results and limitations](docs/results.md)
+- [Coding style](docs/coding-style.md)
+- [Contributing](CONTRIBUTING.md)
 
 The production HyperParallel integration is developed separately in [mindspore-ai/hyper-parallel#1833](https://github.com/mindspore-ai/hyper-parallel/pull/1833).
 

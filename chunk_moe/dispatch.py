@@ -54,7 +54,10 @@ def prepare_dispatch(
 def launch_dispatch(dispatch: ChunkDispatch, ep_group: Optional[object]) -> PendingExchange:
     """Start the hidden-state dispatch for one chunk."""
     return launch_exchange(
-        dispatch.states, dispatch.metadata.receive_counts, dispatch.metadata.send_counts, ep_group,
+        dispatch.states,
+        dispatch.metadata.receive_counts,
+        dispatch.metadata.send_counts,
+        ep_group,
     )
 
 
@@ -74,7 +77,10 @@ def run_experts_and_launch_combine(
             f"expert_fn must preserve the input shape, got {local_outputs.shape} and {received_states.shape}",
         )
     return launch_exchange(
-        local_outputs.contiguous(), dispatch.metadata.send_counts, dispatch.metadata.receive_counts, ep_group,
+        local_outputs.contiguous(),
+        dispatch.metadata.send_counts,
+        dispatch.metadata.receive_counts,
+        ep_group,
     )
 
 
