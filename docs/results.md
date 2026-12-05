@@ -2,6 +2,23 @@
 
 以下结果来自 HyperParallel 集成验证，用于说明方法的适用范围，不是本仓库附带的训练框架或收益承诺。
 
+## 已验证优化的覆盖情况
+
+| 优化点 | 独立仓库状态 |
+| --- | --- |
+| N=2 连续前向流水和跨 pair 预取 | 已实现 |
+| grouped-GEMM 接入 | 通过 `expert_fn` 注入，由调用方提供 |
+| 批量专家计数交换与合并 DtoH | 已实现 |
+| 预计算通信 counts 和接收专家 ID | 已实现 |
+| fused NPU permute/unpermute | 已实现，NPU 默认启用 |
+| fused 路径跳过无用索引和权重预构造 | 已实现 |
+| 通用路径 FP32 排序键 | 已实现，限制在 FP32 精确整数范围内 |
+| pair 级可选重计算 | 已实现 |
+| Start/End 反向异步边界 | 已实现，实验性 |
+| 异步发送/接收 buffer 生命周期 | 已实现并有测试 |
+
+通信 buffer 零拷贝、显式反向调度、跨 micro-batch FWD/BWD overlap 尚未实现，不计入上述已验证优化。
+
 ## 单节点端到端结果
 
 配置：Qwen3-30B-A3B 完整 48 层随机参数、单节点 8 张 Ascend NPU、BF16、DP8/FSDP2、EP8、TP1/PP1/CP1、micro-batch=1、global batch=8、grouped-GEMM、48 层全量 activation checkpoint。每种配置连续训练 12 步，耗时取第 3–12 步平均。
@@ -34,7 +51,7 @@
 ## 当前限制
 
 - 反向 Start/End 不是显式反向流水，收益依赖 autograd 调度。
-- 尚未在本独立仓库中提供 fused permute、capacity limit、共享专家或 FSDP 适配。
+- 已提供 fused NPU permute/unpermute；capacity limit、共享专家或 FSDP 适配仍由接入框架负责。
 - NCCL 路径保留通用实现，但当前性能数据来自 Ascend HCCL。
 - 跨 micro-batch FWD/BWD overlap 不属于当前实现。
 

@@ -41,6 +41,8 @@ class _ChunkInputs:
     topk_weights: torch.Tensor
     ranges: List[tuple]
     metadata: List[ChunkMetadata]
+    global_expert_count: int
+    use_fused_permute: bool
 
 
 def _materialize(inputs: _ChunkInputs, index: int) -> ChunkDispatch:
@@ -50,6 +52,8 @@ def _materialize(inputs: _ChunkInputs, index: int) -> ChunkDispatch:
         inputs.topk_indices[start:end],
         inputs.topk_weights[start:end],
         inputs.metadata[index],
+        inputs.global_expert_count,
+        inputs.use_fused_permute,
     )
 
 
@@ -200,6 +204,7 @@ def chunk_moe_forward(
     num_chunks: int = 0,
     chunk_size: int = 0,
     recompute: bool = False,
+    use_fused_permute: bool = True,
 ) -> torch.Tensor:
     """Route once, then execute token chunks with pipelined expert-parallel communication.
 
@@ -219,12 +224,16 @@ def chunk_moe_forward(
         num_chunks: Fixed number of chunks. Zero disables fixed-count chunking.
         chunk_size: Maximum tokens per chunk. Mutually exclusive with ``num_chunks``.
         recompute: Recompute independent pairs during backward.
+        use_fused_permute: Use fused token permutation on NPU. Other devices
+            always use the generic permutation path.
 
     Returns:
         Weighted expert output with the same shape as ``hidden_states``.
     """
     if not isinstance(recompute, bool):
         raise ValueError(f"recompute must be a boolean, got {recompute!r}")
+    if not isinstance(use_fused_permute, bool):
+        raise ValueError(f"use_fused_permute must be a boolean, got {use_fused_permute!r}")
     original_shape = hidden_states.shape
     if hidden_states.ndim not in (2, 3):
         raise ValueError(f"hidden_states must have shape [T, H] or [B, S, H], got {original_shape}")
@@ -232,8 +241,17 @@ def chunk_moe_forward(
     topk_indices, topk_weights = router_fn(flat_states)
     if topk_indices.shape != topk_weights.shape or topk_indices.shape[0] != flat_states.shape[0]:
         raise ValueError("router_fn must return topk_indices and topk_weights with matching [T, K] shapes")
+    ep_size = 1 if ep_group is None else dist.get_world_size(group=ep_group)
     ep_rank = 0 if ep_group is None else dist.get_rank(group=ep_group)
     plan = prepare_chunk_plan(topk_indices, local_expert_count, ep_group, num_chunks, chunk_size)
-    inputs = _ChunkInputs(flat_states, topk_indices, topk_weights, plan.ranges, plan.metadata)
+    inputs = _ChunkInputs(
+        flat_states,
+        topk_indices,
+        topk_weights,
+        plan.ranges,
+        plan.metadata,
+        local_expert_count * ep_size,
+        use_fused_permute,
+    )
     output = _run_forward(inputs, expert_fn, ep_group, ep_rank * local_expert_count, recompute)
     return output.view_as(hidden_states)

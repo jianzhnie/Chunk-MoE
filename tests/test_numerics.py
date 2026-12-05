@@ -155,6 +155,7 @@ def test_invalid_options_raise_value_error():
         {"num_chunks": 2, "chunk_size": 3},
         {"num_chunks": True},
         {"recompute": 1},
+        {"use_fused_permute": 1},
     ):
         with pytest.raises(ValueError):
             chunk_moe_forward(

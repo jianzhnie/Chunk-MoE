@@ -8,6 +8,7 @@ This repository contains only the MoE-layer algorithm. It does not include a tra
 
 - Continuous N=2 forward pipeline with dispatch prefetch and delayed combine waits.
 - One batched expert-count exchange and one host transfer for all chunks.
+- Fused NPU token permute/unpermute and FP32 expert-ID sort keys when exactly representable.
 - Differentiable asynchronous AllToAll on NCCL and HCCL, with a synchronous fallback on other backends.
 - Optional independent-pair activation recomputation.
 - Start/End autograd boundaries for asynchronous backward exchanges.
@@ -64,6 +65,7 @@ The output has the same shape as `hidden_states`. Routing runs once on the compl
 | `num_chunks` | Fixed number of chunks, including empty trailing chunks when necessary. `0` disables fixed-count chunking. |
 | `chunk_size` | Maximum tokens per chunk. Ranks are aligned to the same number of collective calls. |
 | `recompute` | Recompute independent pairs during backward. Disabled by default. |
+| `use_fused_permute` | Use fused token permute/unpermute on NPU. Enabled by default; other devices use generic permutation. |
 | `ep_group` | Torch distributed EP process group. `None` means EP=1. |
 
 `num_chunks` and `chunk_size` are mutually exclusive. With both set to zero, the MoE layer executes as one chunk. N=2 is the recommended starting point; increasing N can add enough indexing, scheduling, and memory overhead to cancel communication gains.

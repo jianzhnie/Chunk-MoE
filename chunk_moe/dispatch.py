@@ -28,10 +28,12 @@ class ChunkDispatch:
     """Prepared tensors needed to restore one chunk after expert execution."""
 
     states: torch.Tensor
-    expert_weights: torch.Tensor
-    source_indices: torch.Tensor
+    expert_weights: Optional[torch.Tensor]
+    source_indices: Optional[torch.Tensor]
     dispatch_order: torch.Tensor
     metadata: ChunkMetadata
+    unpermute_indices: Optional[torch.Tensor] = None
+    routing_weights: Optional[torch.Tensor] = None
 
 
 def prepare_dispatch(
@@ -39,13 +41,39 @@ def prepare_dispatch(
     topk_indices: torch.Tensor,
     topk_weights: torch.Tensor,
     metadata: ChunkMetadata,
+    global_expert_count: int,
+    use_fused_permute: bool,
 ) -> ChunkDispatch:
     """Sort routed slots by global expert ID without re-exchanging counts."""
     token_count, experts_per_token = topk_indices.shape
     flat_states = hidden_states.reshape(token_count, hidden_states.shape[-1])
     expert_indices = topk_indices.reshape(-1)
+    if use_fused_permute and hidden_states.device.type == "npu":
+        import torch_npu
+
+        states, unpermute_indices = torch_npu.npu_moe_token_permute(
+            flat_states,
+            topk_indices.to(torch.int32),
+        )
+        dispatch_order = torch.empty_like(unpermute_indices, dtype=torch.int64)
+        dispatch_order.scatter_(
+            0,
+            unpermute_indices.to(torch.int64),
+            torch.arange(unpermute_indices.numel(), device=unpermute_indices.device),
+        )
+        return ChunkDispatch(
+            states,
+            None,
+            None,
+            dispatch_order,
+            metadata,
+            unpermute_indices,
+            topk_weights,
+        )
+
     source_indices = torch.arange(token_count, device=hidden_states.device).repeat_interleave(experts_per_token)
-    dispatch_order = expert_indices.argsort()
+    sort_keys = expert_indices.to(torch.float32) if global_expert_count <= 2**24 else expert_indices
+    dispatch_order = sort_keys.argsort()
     states = flat_states[source_indices[dispatch_order]].contiguous()
     expert_weights = topk_weights.reshape(-1).to(dtype=hidden_states.dtype)
     return ChunkDispatch(states, expert_weights, source_indices, dispatch_order, metadata)
@@ -93,6 +121,14 @@ def aggregate_chunk(
 ) -> torch.Tensor:
     """Restore token order and sum weighted top-k routes for one chunk."""
     combined_outputs = wait_exchange(combined_exchange, ep_group)
+    if dispatch.unpermute_indices is not None:
+        import torch_npu
+
+        return torch_npu.npu_moe_token_unpermute(
+            combined_outputs,
+            dispatch.unpermute_indices,
+            dispatch.routing_weights,
+        ).unsqueeze(0)
     route_order = dispatch.dispatch_order
     weighted = combined_outputs * dispatch.expert_weights[route_order].unsqueeze(-1)
     output = combined_outputs.new_zeros((token_count, hidden_size))

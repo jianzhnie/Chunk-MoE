@@ -40,6 +40,8 @@ Chunk 3:                      Dispatch预取 -> Expert
 - 多次 device-to-host 同步；
 - 在专家计算临界区构造通信元数据。
 
+NPU 默认使用 fused token permute/unpermute，并跳过该路径不会使用的 source indices 和 expert weights 预构造。通用路径在全局专家数不超过 2^24 时使用 FP32 排序键，避免 Ascend int64 AiCPU 排序；超出精确表示范围时保留原整数排序。
+
 ## 异步通信与生命周期
 
 NCCL/HCCL 使用显式 `async_op=True`。前向仍在消费通信输出前等待。

@@ -83,13 +83,15 @@ def main():
                 parameter.grad = None
             return output.detach(), grads
 
-        expected, expected_grads = run()
-        for options in ({"num_chunks": 2}, {"num_chunks": 4}, {"num_chunks": 2, "recompute": True}):
-            actual, actual_grads = run(**options)
-            tolerance = {"rtol": 2e-2, "atol": 2e-3} if dtype == torch.bfloat16 else {"rtol": 1e-4, "atol": 1e-5}
-            torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
-            for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-                torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
+        expected, expected_grads = run(use_fused_permute=False)
+        fused_options = (False, True) if device_type == "npu" else (False,)
+        for use_fused_permute in fused_options:
+            for options in ({"num_chunks": 2}, {"num_chunks": 4}, {"num_chunks": 2, "recompute": True}):
+                actual, actual_grads = run(use_fused_permute=use_fused_permute, **options)
+                tolerance = {"rtol": 2e-2, "atol": 2e-3} if dtype == torch.bfloat16 else {"rtol": 1e-4, "atol": 1e-5}
+                torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
+                for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                    torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
         dist.barrier()
         if rank == 0:
             print(f"Chunk-MoE distributed numerical check passed on {device_type} with {dist.get_world_size()} ranks")

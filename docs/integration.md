@@ -26,6 +26,8 @@
 - `chunk_size` 通过 AllReduce 对齐最大 Chunk 数，必要时补空 Chunk。
 - NCCL/HCCL 使用 ragged 异步 A2A；其他后端退化为同步 ragged A2A。
 - 未初始化分布式时传 `ep_group=None`，使用本地 EP=1 路径。
+- NPU 默认启用 fused permute/unpermute；可通过 `use_fused_permute=False` 使用通用路径进行对照。
+- 通用排序在全局专家数不超过 2^24 时使用 FP32 排序键，超出精确表示范围时使用原整数类型。
 
 ## 调用方职责
 
