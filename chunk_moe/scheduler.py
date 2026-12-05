@@ -14,12 +14,11 @@
 
 """Continuous N=2 Chunk-MoE scheduling."""
 
-from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Tuple
+from contextlib import nullcontext
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
 import torch
-import torch.distributed as dist
-from torch.utils.checkpoint import checkpoint
+from torch.utils import checkpoint
 
 from chunk_moe.dispatch import (
     ChunkDispatch,
@@ -28,18 +27,17 @@ from chunk_moe.dispatch import (
     prepare_dispatch,
     run_experts_and_launch_combine,
 )
-from chunk_moe.metadata import ChunkMetadata, prepare_chunk_plan
+from chunk_moe.metadata import ChunkMetadata, ep_group_rank, ep_group_size, prepare_chunk_plan, validate_chunk_options
 
 RouterFn = Callable[[torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 ExpertFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
-@dataclass(frozen=True)
-class ChunkInputs:
+class ChunkInputs(NamedTuple):
     hidden_states: torch.Tensor
     topk_indices: torch.Tensor
     topk_weights: torch.Tensor
-    ranges: List[tuple]
+    ranges: List[Tuple[int, int]]
     metadata: List[ChunkMetadata]
     global_expert_count: int
     use_fused_permute: bool
@@ -121,7 +119,7 @@ def forward_pair(
     ep_group: Optional[Any],
     expert_offset: int,
     index: int,
-):
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run an independent pair so checkpointing never replays another pair's collectives."""
     has_next = index + 1 < len(inputs.metadata)
     current = materialize_chunk_dispatch(inputs, index)
@@ -179,15 +177,17 @@ def run_forward(
         return forward_pipeline(inputs, expert_fn, ep_group, expert_offset)
     outputs = []
     for index in range(0, len(inputs.metadata), 2):
-        current, following = checkpoint(
-            forward_pair,
-            inputs,
-            expert_fn,
-            ep_group,
-            expert_offset,
-            index,
-            use_reentrant=False,
-        )
+        # Replay the full pair so every launch reaches its wait. PyTorch 2.0 always replays fully.
+        with getattr(checkpoint, "set_checkpoint_early_stop", nullcontext)(False):
+            current, following = checkpoint.checkpoint(
+                forward_pair,
+                inputs,
+                expert_fn,
+                ep_group,
+                expert_offset,
+                index,
+                use_reentrant=False,
+            )
         outputs.append(current)
         if following is not None:
             outputs.append(following)
@@ -234,15 +234,32 @@ def chunk_moe_forward(
         raise ValueError(f"recompute must be a boolean, got {recompute!r}")
     if not isinstance(use_fused_permute, bool):
         raise ValueError(f"use_fused_permute must be a boolean, got {use_fused_permute!r}")
+    validate_chunk_options(num_chunks, chunk_size)
+    if isinstance(local_expert_count, bool) or not isinstance(local_expert_count, int) or local_expert_count <= 0:
+        raise ValueError("local_expert_count must be a positive integer")
     original_shape = hidden_states.shape
     if hidden_states.ndim not in (2, 3):
         raise ValueError(f"hidden_states must have shape [T, H] or [B, S, H], got {original_shape}")
-    flat_states = hidden_states.reshape(-1, hidden_states.shape[-1])
-    topk_indices, topk_weights = router_fn(flat_states)
-    if topk_indices.shape != topk_weights.shape or topk_indices.shape[0] != flat_states.shape[0]:
-        raise ValueError("router_fn must return topk_indices and topk_weights with matching [T, K] shapes")
-    ep_size = 1 if ep_group is None else dist.get_world_size(group=ep_group)
-    ep_rank = 0 if ep_group is None else dist.get_rank(group=ep_group)
+    flat_states = hidden_states.flatten(0, 1) if hidden_states.ndim == 3 else hidden_states
+    routes = router_fn(flat_states)
+    if not isinstance(routes, (tuple, list)) or len(routes) != 2:
+        raise ValueError("router_fn must return a pair of tensors")
+    topk_indices, topk_weights = routes
+    if (
+        not isinstance(topk_indices, torch.Tensor)
+        or not isinstance(topk_weights, torch.Tensor)
+        or topk_indices.ndim != 2
+        or topk_indices.shape != topk_weights.shape
+        or topk_indices.shape[0] != flat_states.shape[0]
+        or topk_indices.shape[1] == 0
+    ):
+        raise ValueError("router_fn must return tensors with matching [T, K] shapes and K > 0")
+    if topk_indices.device != flat_states.device or topk_weights.device != flat_states.device:
+        raise ValueError("router_fn outputs must be on the same device as hidden_states")
+    if topk_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("router_fn expert IDs must have dtype int32 or int64")
+    ep_size = ep_group_size(ep_group)
+    ep_rank = ep_group_rank(ep_group)
     plan = prepare_chunk_plan(topk_indices, local_expert_count, ep_group, num_chunks, chunk_size)
     inputs = ChunkInputs(
         flat_states,

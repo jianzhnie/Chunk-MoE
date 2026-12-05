@@ -47,6 +47,19 @@ class SynchronousAllToAll(torch.autograd.Function):
         return grad_input, None, None, None
 
 
+@dataclass
+class InFlight:
+    """Own both buffers until the collective completes."""
+
+    work: Any
+    send: torch.Tensor
+    receive: torch.Tensor
+
+    def wait(self) -> torch.Tensor:
+        self.work.wait()
+        return self.receive
+
+
 class AsyncAllToAllStart(torch.autograd.Function):
     """Launch an exchange and finish its inverse before input gradients propagate."""
 
@@ -63,18 +76,16 @@ class AsyncAllToAllStart(torch.autograd.Function):
             group=group,
             async_op=True,
         )
-        ctx.comm = [(work, send)]
+        ctx.set_materialize_grads(False)
+        ctx.comm = [InFlight(work, send, output)]
         return ctx.comm, output
 
     @staticmethod
     def backward(ctx: Any, grad_comm: Any, grad_output: torch.Tensor):
         """Wait for the inverse exchange launched by the matching end node."""
         del grad_comm, grad_output
-        if ctx.comm:
-            work, _ = ctx.comm.pop()
-            if work is not None:
-                work.wait()
-        return None, None, None, None
+        grad_input = ctx.comm.pop().wait()
+        return grad_input, None, None, None
 
 
 class AsyncAllToAllEnd(torch.autograd.Function):
@@ -83,20 +94,15 @@ class AsyncAllToAllEnd(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any,
-        comm: list,
-        inputs: torch.Tensor,
+        comm: list[InFlight],
         output: torch.Tensor,
         group: Any,
         output_splits: List[int],
         input_splits: List[int],
     ):
         """Complete the forward exchange before exposing its output."""
-        del inputs
         ctx.comm = comm
-        if ctx.comm:
-            work, _ = ctx.comm.pop()
-            if work is not None:
-                work.wait()
+        comm.pop().wait()
         ctx.group = group
         ctx.output_splits = input_splits
         ctx.input_splits = output_splits
@@ -115,20 +121,18 @@ class AsyncAllToAllEnd(torch.autograd.Function):
             group=ctx.group,
             async_op=True,
         )
-        ctx.comm.append((work, grad_send))
-        return None, grad_input, grad_output, None, None, None
+        ctx.comm.append(InFlight(work, grad_send, grad_input))
+        return None, None, None, None, None
 
 
 @dataclass
 class PendingExchange:
     """One in-flight exchange and the state needed by its consumer."""
 
-    inputs: torch.Tensor
     output: torch.Tensor
     send_counts: List[int]
     receive_counts: List[int]
-    comm: Optional[list] = None
-    send_buffer: Optional[torch.Tensor] = None
+    comm: Optional[list[InFlight]] = None
 
 
 def launch_exchange(
@@ -139,13 +143,12 @@ def launch_exchange(
 ) -> PendingExchange:
     """Launch an asynchronous exchange on NCCL/HCCL and a synchronous one elsewhere."""
     if group is None or dist.get_world_size(group=group) == 1:
-        return PendingExchange(inputs, inputs, input_splits, output_splits)
-    pending = PendingExchange(inputs, inputs, input_splits, output_splits)
+        return PendingExchange(inputs, input_splits, output_splits)
+    pending = PendingExchange(inputs, input_splits, output_splits)
     if dist.get_backend(group) in ("nccl", "hccl"):
         comm, output = AsyncAllToAllStart.apply(inputs, group, output_splits, input_splits)
         pending.comm = comm
         pending.output = output
-        pending.send_buffer = comm[0][1]
     else:
         pending.output = SynchronousAllToAll.apply(inputs, input_splits, output_splits, group)
     return pending
@@ -156,13 +159,12 @@ def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tens
     if exchange.comm is not None:
         output = AsyncAllToAllEnd.apply(
             exchange.comm,
-            exchange.inputs,
             exchange.output,
             group,
             exchange.receive_counts,
             exchange.send_counts,
         )
         exchange.comm = None
-        exchange.send_buffer = None
+        exchange.output = output
         return output
     return exchange.output

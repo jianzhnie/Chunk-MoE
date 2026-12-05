@@ -7,7 +7,7 @@
 - `topk_indices`: `[T, K]`，全局专家 ID；
 - `topk_weights`: `[T, K]`，对应路由权重。
 
-两个返回值形状必须一致。Router 可以包含可训练参数，梯度会正常回传。负载均衡损失、capacity limit 和共享专家由调用方处理，当前核心 API 不接管这些语义。
+两个返回值形状必须一致，且专家 ID 必须位于 `[0, local_expert_count * ep_size)`。无效 ID 会在 payload 通信前抛出 `ValueError`。Router 可以包含可训练参数，梯度会正常回传。负载均衡损失、capacity limit 和共享专家由调用方处理，当前核心 API 不接管这些语义。
 
 ## Experts
 

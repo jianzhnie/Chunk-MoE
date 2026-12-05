@@ -64,7 +64,9 @@ def chunk_ranges(token_count: int, num_chunks: int, chunk_size: int) -> List[Tup
             for index in range(num_chunks)
         ]
     if chunk_size > 0:
-        return [(start, min(start + chunk_size, token_count)) for start in range(0, token_count, chunk_size)]
+        return [(start, min(start + chunk_size, token_count)) for start in range(0, token_count, chunk_size)] or [
+            (0, 0)
+        ]
     return [(0, token_count)]
 
 
@@ -101,31 +103,37 @@ def prepare_chunk_plan(
     chunk_size: int,
 ) -> ChunkPlan:
     """Batch expert-count exchange and split downloads for all chunks."""
-    validate_chunk_options(num_chunks, chunk_size)
-    if local_expert_count <= 0:
-        raise ValueError("local_expert_count must be positive")
-    flat_indices = topk_indices.reshape(-1, topk_indices.shape[-1])
-    token_count = flat_indices.shape[0]
+    token_count = topk_indices.shape[0]
     ranges = chunk_ranges(token_count, num_chunks, chunk_size)
     ranges = align_chunk_ranges(ranges, token_count, chunk_size, topk_indices.device, ep_group)
     ep_size = ep_group_size(ep_group)
     ep_rank = ep_group_rank(ep_group)
     global_expert_count = local_expert_count * ep_size
     expert_offset = ep_rank * local_expert_count
+    # The last bin carries invalid IDs to every rank in the existing counts exchange.
+    count_indices = topk_indices.to(torch.int64)
+    valid = (count_indices >= 0) & (count_indices < global_expert_count)
+    count_indices = count_indices.masked_fill(~valid, global_expert_count)
     local_counts = torch.stack(
-        [torch.bincount(flat_indices[start:end].reshape(-1), minlength=global_expert_count) for start, end in ranges]
+        [
+            torch.bincount(count_indices[start:end].reshape(-1), minlength=global_expert_count + 1)
+            for start, end in ranges
+        ]
     )
     received_counts = exchange_expert_counts(local_counts, ep_group)
-    send_counts = local_counts.reshape(len(ranges), ep_size, local_expert_count).sum(dim=-1)
+    send_counts = local_counts[:, :-1].reshape(len(ranges), ep_size, local_expert_count).sum(dim=-1)
     local_received = received_counts[..., expert_offset : expert_offset + local_expert_count]
     receive_counts = local_received.sum(dim=-1)
-    counts_host = torch.cat((send_counts.reshape(-1), receive_counts.reshape(-1))).tolist()
+    invalid_count = received_counts[..., -1].sum().reshape(1)
+    counts_host = torch.cat((send_counts.reshape(-1), receive_counts.reshape(-1), invalid_count)).tolist()
+    if counts_host.pop():
+        raise ValueError(f"router_fn expert IDs must be in [0, {global_expert_count}) on every EP rank")
     receive_offset = len(ranges) * ep_size
     local_expert_ids = torch.arange(
         expert_offset,
         expert_offset + local_expert_count,
-        dtype=flat_indices.dtype,
-        device=flat_indices.device,
+        dtype=topk_indices.dtype,
+        device=topk_indices.device,
     )
     peer_expert_ids = local_expert_ids.repeat(ep_size)
     metadata = []

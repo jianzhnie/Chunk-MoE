@@ -62,6 +62,7 @@ def run_case(hidden, router_weight, experts, indices, **options):
         {"num_chunks": 2},
         {"num_chunks": 4},
         {"num_chunks": 5},
+        {"num_chunks": 9},
         {"chunk_size": 3},
         {"num_chunks": 2, "recompute": True},
         {"num_chunks": 4, "recompute": True},
@@ -75,15 +76,17 @@ def test_forward_backward_match_whole_batch(options):
     experts = PackedExperts()
     indices = torch.arange(14).reshape(7, 2) % 4
 
-    expected = run_case(hidden, router_weight, experts, indices)
-    expected.square().mean().backward()
+    route_weights = (hidden @ router_weight.t()).softmax(-1).gather(1, indices)
+    expert_outputs = experts(hidden.repeat_interleave(2, dim=0), indices.flatten()).reshape(7, 2, 8)
+    expected = (expert_outputs * route_weights.unsqueeze(-1)).sum(dim=1)
+    expected.square().sum().backward()
     expected_grads = [hidden.grad.clone(), router_weight.grad.clone()]
     expected_grads.extend(parameter.grad.clone() for parameter in experts.parameters())
 
     for parameter in [hidden, router_weight, *experts.parameters()]:
         parameter.grad = None
     actual = run_case(hidden, router_weight, experts, indices, **options)
-    actual.square().mean().backward()
+    actual.square().sum().backward()
     actual_grads = [hidden.grad, router_weight.grad]
     actual_grads.extend(parameter.grad for parameter in experts.parameters())
 
@@ -165,3 +168,33 @@ def test_invalid_options_raise_value_error():
                 local_expert_count=4,
                 **options,
             )
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_empty_fixed_size_batch_preserves_gradients(recompute):
+    hidden = torch.empty(0, 8, requires_grad=True)
+    router_weight = nn.Parameter(torch.randn(4, 8))
+    experts = PackedExperts()
+    indices = torch.empty(0, 2, dtype=torch.long)
+    expected = run_case(hidden, router_weight, experts, indices)
+    parameters = (hidden, router_weight, *experts.parameters())
+    expected_grads = torch.autograd.grad(expected.sum(), parameters)
+
+    actual = run_case(hidden, router_weight, experts, indices, chunk_size=3, recompute=recompute)
+    torch.testing.assert_close(actual, expected)
+    for actual_grad, expected_grad in zip(torch.autograd.grad(actual.sum(), parameters), expected_grads):
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 4, 2**40])
+def test_invalid_expert_ids_raise_value_error(bad_id):
+    hidden = torch.randn(3, 8)
+    indices = torch.full((3, 2), bad_id)
+    weights = torch.full((3, 2), 0.5)
+    with pytest.raises(ValueError, match="expert IDs"):
+        chunk_moe_forward(
+            hidden,
+            router_fn=lambda _: (indices, weights),
+            expert_fn=PackedExperts(),
+            local_expert_count=4,
+        )

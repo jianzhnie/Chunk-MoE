@@ -15,6 +15,7 @@
 """Asynchronous communication boundary tests without distributed setup."""
 
 from unittest.mock import Mock, patch
+from weakref import ref
 
 import torch
 
@@ -31,16 +32,23 @@ def test_backward_launches_before_matching_wait_and_releases_buffer():
         launches.append(kwargs["async_op"])
         if len(launches) == 2:
             assert work.wait.call_count == 1
-        output.copy_(inputs)
+        send_ref, receive_ref = ref(inputs), ref(output)
+
+        def complete():
+            send, receive = send_ref(), receive_ref()
+            assert send is not None and receive is not None
+            receive.copy_(send)
+
+        work.wait.side_effect = complete
         return work
 
     with patch("chunk_moe.collectives.dist.all_to_all_single", side_effect=exchange):
         comm, output = AsyncAllToAllStart.apply(states, object(), [1, 2], [2, 1])
-        actual = AsyncAllToAllEnd.apply(comm, states, output, object(), [1, 2], [2, 1])
-        actual.sum().backward()
+        actual = AsyncAllToAllEnd.apply(comm, output, object(), [1, 2], [2, 1])
+        (actual.square().sum() + states.sum()).backward()
 
     torch.testing.assert_close(actual, states)
-    torch.testing.assert_close(states.grad, torch.ones_like(states))
+    torch.testing.assert_close(states.grad, 2 * states + 1)
     assert work.wait.call_count == 2
     assert comm == []
     assert launches == [True, True]

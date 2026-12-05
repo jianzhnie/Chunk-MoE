@@ -82,7 +82,7 @@ torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 CHUNK_MOE_DEVICE=npu torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 ```
 
-The checks compare whole-batch and chunked outputs, input/router/expert gradients, empty and uneven chunks, recomputation, scheduling order, and asynchronous buffer lifetime.
+The checks compare whole-batch and chunked outputs, input/router/expert gradients, empty inputs and chunks, uneven chunks, invalid expert IDs, recomputation, scheduling order, and asynchronous buffer lifetime.
 
 ## Documentation
 

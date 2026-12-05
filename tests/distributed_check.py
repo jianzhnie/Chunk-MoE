@@ -59,9 +59,10 @@ def main():
         experts = PackedExperts().to(device=device, dtype=dtype)
         router_weight = nn.Parameter((torch.randn(4, 8) * 0.2).to(device=device, dtype=dtype))
         generator = torch.Generator().manual_seed(20261206 + rank)
-        hidden = torch.randn(7, 8, generator=generator).to(device=device, dtype=dtype).requires_grad_()
-        indices = (torch.arange(14).reshape(7, 2) % 4).to(device)
-        upstream = torch.randn(7, 8, generator=generator).to(device=device, dtype=dtype)
+        token_count = (7, 2)[rank]
+        hidden = torch.randn(token_count, 8, generator=generator).to(device=device, dtype=dtype).requires_grad_()
+        indices = (torch.arange(token_count * 2).reshape(token_count, 2) % 4).to(device)
+        upstream = torch.randn(token_count, 8, generator=generator).to(device=device, dtype=dtype)
 
         def run(**options):
             def router_fn(states):
@@ -86,7 +87,15 @@ def main():
         expected, expected_grads = run(use_fused_permute=False)
         fused_options = (False, True) if device_type == "npu" else (False,)
         for use_fused_permute in fused_options:
-            for options in ({"num_chunks": 2}, {"num_chunks": 4}, {"num_chunks": 2, "recompute": True}):
+            for options in (
+                {"num_chunks": 2},
+                {"num_chunks": 4},
+                {"num_chunks": 5},
+                {"num_chunks": 2, "recompute": True},
+                {"num_chunks": 4, "recompute": True},
+                {"chunk_size": 3},
+                {"chunk_size": 3, "recompute": True},
+            ):
                 actual, actual_grads = run(use_fused_permute=use_fused_permute, **options)
                 tolerance = {"rtol": 2e-2, "atol": 2e-3} if dtype == torch.bfloat16 else {"rtol": 1e-4, "atol": 1e-5}
                 torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
