@@ -15,6 +15,7 @@
 """Routing metadata shared by all token chunks."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, List, Optional, Tuple
 
 import torch
@@ -95,6 +96,24 @@ def exchange_expert_counts(counts: torch.Tensor, ep_group: Optional[Any]) -> tor
     return gathered.reshape(ep_size, *counts.shape).permute(1, 0, 2)
 
 
+@lru_cache(maxsize=64)
+def peer_expert_id_template(
+    local_expert_count: int,
+    ep_size: int,
+    ep_rank: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a read-only peer-major expert ID template for one EP configuration."""
+    expert_offset = ep_rank * local_expert_count
+    return torch.arange(
+        expert_offset,
+        expert_offset + local_expert_count,
+        dtype=dtype,
+        device=device,
+    ).repeat(ep_size)
+
+
 def prepare_chunk_plan(
     topk_indices: torch.Tensor,
     local_expert_count: int,
@@ -129,13 +148,13 @@ def prepare_chunk_plan(
     if counts_host.pop():
         raise ValueError(f"router_fn expert IDs must be in [0, {global_expert_count}) on every EP rank")
     receive_offset = len(ranges) * ep_size
-    local_expert_ids = torch.arange(
-        expert_offset,
-        expert_offset + local_expert_count,
-        dtype=topk_indices.dtype,
-        device=topk_indices.device,
+    peer_expert_ids = peer_expert_id_template(
+        local_expert_count,
+        ep_size,
+        ep_rank,
+        topk_indices.dtype,
+        topk_indices.device,
     )
-    peer_expert_ids = local_expert_ids.repeat(ep_size)
     metadata = []
     for index in range(len(ranges)):
         receive_splits = counts_host[receive_offset + index * ep_size : receive_offset + (index + 1) * ep_size]

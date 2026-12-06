@@ -95,6 +95,8 @@ CHUNK_MOE_DEVICE=npu torchrun --standalone --nproc_per_node=2 tests/distributed_
 - [算法与实现](docs/algorithm.md)
 - [接入约定](docs/integration.md)
 - [实测结果与限制](docs/results.md)
+- [后续优化方向](docs/optimization-roadmap.md)
+- [改进方向实验记录](docs/optimization-experiments.md)
 - [代码规范](docs/coding-style.md)
 - [贡献指南](CONTRIBUTING.md)
 

@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from chunk_moe import chunk_moe_forward
+from chunk_moe.metadata import peer_expert_id_template
 from chunk_moe.scheduler import launch_dispatch as real_launch_dispatch
 
 
@@ -224,3 +225,17 @@ def test_generic_aggregation_uses_promoted_dtype():
         torch.autograd.grad(expected.sum(), parameters),
     ):
         torch.testing.assert_close(actual_grad, expected_grad)
+
+
+def test_peer_expert_id_template_is_cached_without_aliasing_results():
+    """Constant metadata is reused, while each received-ID result owns new storage."""
+    arguments = (2, 2, 1, torch.int64, torch.device("cpu"))
+    template = peer_expert_id_template(*arguments)
+    assert template is peer_expert_id_template(*arguments)
+    torch.testing.assert_close(template, torch.tensor([2, 3, 2, 3]))
+
+    counts = torch.tensor([1, 2, 0, 1])
+    first = torch.repeat_interleave(template, counts)
+    second = torch.repeat_interleave(template, counts)
+    assert first.data_ptr() != second.data_ptr()
+    torch.testing.assert_close(first, second)
