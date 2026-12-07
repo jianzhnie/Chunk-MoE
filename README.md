@@ -95,10 +95,7 @@ Local tests compare outputs and input, router, and expert gradients against a di
 - [Algorithm and implementation](docs/algorithm.md)
 - [Integration contract](docs/integration.md)
 - [Measured results and limitations](docs/results.md)
-- [Optimization and end-to-end validation](docs/optimization-and-validation.md)
-- [Framework optimization research](docs/framework-optimization-research.md)
-- [Optimization roadmap](docs/optimization-roadmap.md)
-- [Optimization experiment log](docs/optimization-experiments.md)
+- [Optimization and validation guide](docs/optimization-guide.md)
 - [Coding style](docs/coding-style.md)
 - [Contributing](CONTRIBUTING.md)
 

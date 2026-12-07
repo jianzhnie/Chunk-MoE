@@ -274,7 +274,7 @@ Pair 1：Chunk 2 + Chunk 3 → 完整 checkpoint 区域
 
 本仓库不实现 Router、专家权重、grouped-GEMM、FSDP 或训练循环，这些能力由调用方或接入框架提供。
 
-接入约定见 [integration.md](integration.md)，实测配置与结果见 [results.md](results.md)，后续优化见 [optimization-roadmap.md](optimization-roadmap.md)。
+接入约定见 [integration.md](integration.md)，实测配置与结果见 [results.md](results.md)，后续优化见 [optimization-guide.md](optimization-guide.md)。
 
 ## 参考
 
