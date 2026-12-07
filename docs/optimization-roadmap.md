@@ -100,6 +100,115 @@ micro-batch i+1 forward  ‖  micro-batch i backward
 
 它提供比层内 Chunk 更长的独立计算窗口，但要求至少两个 micro-batch；PP>1 通常还需要 VPP，并与 FSDP 参数生命周期紧密相关。该能力属于训练框架上层调度，不纳入独立 MoE 层仓库。
 
+## 方向七：等长 Chunk 的全局代价感知重排
+
+### 原理
+
+等长只表示原始 token 数相同，不代表通信量、专家计算量或 grouped-GEMM 效率相同。该方案不改变 Chunk 的 token 边界和内容，只根据每个 Chunk 的通信与计算代价重新安排执行顺序，让通信密集型 Chunk 与计算密集型 Chunk 搭配。
+
+当前流水中，当前 Chunk 的专家计算可以覆盖前一个 Chunk 的 combine 和后续 Chunk 提前启动的 dispatch：
+
+```text
+当前 Chunk 的 Expert 计算
+          ‖
+前一个 Chunk 的 Combine + 后续 Chunk 的 Dispatch
+```
+
+例如两个 Chunk 的通信和计算时间分别为：
+
+| Chunk | 通信时间 | 专家计算时间 |
+| --- | ---: | ---: |
+| A | 8 ms | 2 ms |
+| B | 2 ms | 8 ms |
+
+B 的 8 ms 计算可以覆盖 A 的 8 ms 通信。如果两个 Chunk 都是通信 8 ms、计算 2 ms，无论怎样重排都缺少计算窗口。重排只能改善顺序，不能制造独立计算。
+
+### 代价模型
+
+复用当前已有的一次专家计数 AllGather，不增加新的集合通信：
+
+```text
+received_expert_counts[chunk, src_rank, global_expert]
+```
+
+通信代价近似为：
+
+```text
+comm_cost[c] ≈
+    (dispatch_rows[c] + combine_rows[c])
+    × hidden_size × dtype_size / 有效带宽
+    + 集合调用固定开销
+```
+
+计算代价需要取各 rank 的最慢值，并考虑小组 GEMM 惩罚：
+
+```text
+compute_cost[c] =
+    max_over_rank(
+        Σ tokens_received[c, rank, expert] × 单 token 专家计算量
+        + 小专家分组和 launch 惩罚
+    )
+```
+
+对候选执行顺序 π，估计暴露通信和调度开销：
+
+```text
+score(π) =
+    Σ max(0, 相邻 Chunk 通信时间 - 当前 Chunk 计算时间)
+    + 小专家分组惩罚
+    + 调度与驻留开销
+```
+
+选择得分较低的排列。Chunk 很少时可以枚举，较多时使用通信重/计算轻与通信轻/计算重交替等启发式策略。
+
+### 全局一致性
+
+所有 EP rank 必须以相同顺序发起集合通信，不能只根据本地负载重排。正确流程为：
+
+```text
+各 rank 的 Chunk 专家计数
+          │
+          ▼
+现有的一次 AllGather
+          │
+          ▼
+所有 rank 获得相同的全局 counts
+          │
+          ▼
+相同代价模型和 tie-break 规则
+          │
+          ▼
+得到完全一致的执行排列
+```
+
+代价相同时固定选择原始 index 较小的 Chunk，保证确定性。实际执行顺序可以是 `0、2、1、3`，最终输出仍按 `0、1、2、3` 拼接。
+
+### 不改变的内容
+
+- Chunk 的 token 边界和内容；
+- Router 的 top-k 结果和权重；
+- 通信 splits 和专家分配；
+- 最终输出恢复顺序。
+
+因此它不需要第二次计数交换，风险低于动态调整边界。
+
+### 收益边界
+
+- N=2 的可调整空间较小；
+- 所有 Chunk 都计算轻、通信重时，没有足够计算可掩盖通信；
+- 各 Chunk 负载相似时，重排收益有限；
+- 模型估计不准或规划开销过大时，可能出现回退。
+
+### 验证方案
+
+按以下顺序逐步验证，暂不直接实现复杂自适应 Chunk 数：
+
+1. 等长连续 Chunk，作为 Baseline；
+2. 等长 Chunk + 全局代价感知重排，隔离顺序收益；
+3. 仅在重排证明有效后，再研究有限候选边界和动态边界。
+
+覆盖自然 Router 和 Zipf 倾斜 Router、单节点与跨节点 EP、N=2/N=4、4K/8K、grouped-GEMM。除稳态耗时、吞吐和显存外，记录规划器 host 时间、计数交换次数、小专家分组数、暴露 A2A 时间及全部梯度一致性。
+
 ## 不优先投入的方向
 
 - 直接增加 N=4/8/16，已有小算子和驻留开销回退证据。

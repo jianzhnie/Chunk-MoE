@@ -66,9 +66,16 @@
 
 结论：在 HyperParallel 接入层验证，先检查 `overlap_shared_expert` 的现有覆盖，再从 micro-batch≥2 的配置开始评估 Combined 1F1B。独立仓库不为此扩张范围。
 
+## 6. 全局代价感知重排：待原型验证
+
+方案已加入[优化路线图](optimization-roadmap.md#方向七等长-chunk-的全局代价感知重排)。保持等长 Chunk 的内容、通信 splits 和输出顺序不变，复用现有全局专家计数，对通信和计算代价进行估计，所有 rank 生成相同的执行排列。
+
+该方案目前只有设计，没有实现或性能结论。下一步先对比原始顺序与重排顺序，并单独测量规划器开销；N=2 的收益空间预计有限，需重点验证 N=4 和倾斜路由场景。
+
 ## 后续优先级
 
 1. HyperParallel 显式反向 Chunk 流水原型。
-2. 兼容环境下的 fused dispatch/combine 双卡验证。
-3. 基于 memory snapshot 的有界工作区复用。
-4. 接入层的 shared expert 和 micro-batch overlap。
+2. 等长 Chunk 的全局代价感知重排原型。
+3. 兼容环境下的 fused dispatch/combine 双卡验证。
+4. 基于 memory snapshot 的有界工作区复用。
+5. 接入层的 shared expert 和 micro-batch overlap。
