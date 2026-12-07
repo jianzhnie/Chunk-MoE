@@ -125,7 +125,7 @@ output[t] = Σ topk_weights[t, k] × Expert(topk_indices[t, k], input[t])
 | 1 | Expert 0 | Combine 0、Dispatch 2 | 等待 Dispatch 0 |
 | 2 | Expert 1 | Combine 1、Dispatch 3 | 等待 Dispatch 1；等待 Combine 0，聚合 0 |
 | 3 | Expert 2 | Combine 2 | 等待 Dispatch 2；等待 Combine 1，聚合 1 |
-| 4 | Expert 3 | Combine 3 | 等待 Dispatch 3；等待 Combine 2，聚合 2 |
+| 4 | Expert 3 | Combine 2 | 等待 Dispatch 3；等待 Combine 2，聚合 2 |
 | 5 | — | — | 等待 Combine 3，聚合 3 |
 
 对应的潜在重叠关系为：
