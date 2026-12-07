@@ -2,7 +2,7 @@
 
 ## 1. 为什么需要 Chunk-MoE
 
-专家并行（EP）把不同专家放在不同设备上。每个 token 被 Router 选中后，需要先发送到目标专家所在设备，计算完成后再发送回原设备。因此，一个 MoE 层包含两次 AllToAll：
+专家并行（EP）把不同专家放在不同设备上。每个 token 被 Router 选中后，需要先发送到目标专家所在设备，计算完成后再发送回原设备。因此，一个 MoE 层包含两次 AllToAll：Dispatch 把 token 的各条路由发送给对应专家所在的 rank，Combine 把专家输出送回 token 的来源 rank。
 
 ```text
 输入 tokens
@@ -64,7 +64,9 @@ Chunk 不会改变专家所在 rank，也不会改变 token 的专家分配。�
 
 ## 3. 路由语义保持不变
 
-Router 在完整本地输入上只执行一次：
+Router 在完整本地输入上只执行一次，得到每个 token 的 top-k 专家 ID 和权重。每个分块按全局专家 ID 重排路由，再用支持不等长分片的 AllToAll 发送 token。接收端按本地专家 ID 执行计算。Combine 沿原路径返回专家输出，来源 rank 按路由权重加权求和，并按原 token 顺序拼接各块输出。
+
+同一个 token 的专家选择和权重与整批执行一致。浮点累加顺序和专家内核可能随分块变化，数值对照应同时检查输出、输入梯度、路由器梯度和专家参数梯度。
 
 ```text
 完整输入 [T, H]
@@ -98,6 +100,8 @@ output[t] = Σ topk_weights[t, k] × Expert(topk_indices[t, k], input[t])
 正确性验证不仅比较输出，还必须比较输入梯度、Router 梯度和专家参数梯度。
 
 ## 4. N=2 连续前向流水
+
+未开启重计算时，只要有两块或更多，前向就先发起前两块的 Dispatch。处理第 i 块时，先等待它的 Dispatch，再执行专家计算并发起 Combine。随后预取第 i+2 块的 Dispatch（如果还有），再等待并聚合第 i−1 块。循环结束后聚合最后一块。
 
 这里的 N=2 指**最多保持两个 Chunk 的通信预取窗口**，不是只能把输入切成两个 Chunk。`num_chunks` 可以大于 2。
 
@@ -140,6 +144,44 @@ D = Dispatch    E = 本地专家计算    C = Combine    A = 输出聚合
 - 流水跨越 pair 边界，不会每两个 Chunk 都重新填充。
 
 第一个 Dispatch 和最后一个 Combine 仍属于流水填充、排空阶段，无法完全消除。通信是否真正被掩盖，还取决于通信时长、专家计算时长以及设备是否能并行推进通信和计算。
+
+
+
+下图以四个分块为例。箭头表示主机提交顺序，框内从上到下执行。
+
+```mermaid
+flowchart TB
+    fill["预取<br/>发起 Dispatch 0、1"]
+    step0["处理第 0 块<br/>等 Dispatch 0 → 专家 0 → 发起 Combine 0<br/>发起 Dispatch 2"]
+    step1["处理第 1 块<br/>等 Dispatch 1 → 专家 1 → 发起 Combine 1<br/>发起 Dispatch 3 → 等 Combine 0 并聚合"]
+    step2["处理第 2 块<br/>等 Dispatch 2 → 专家 2 → 发起 Combine 2<br/>等 Combine 1 并聚合"]
+    step3["处理第 3 块<br/>等 Dispatch 3 → 专家 3 → 发起 Combine 3<br/>等 Combine 2 并聚合"]
+    drain["收尾<br/>等 Combine 3 并聚合"]
+
+    fill --> step0 --> step1 --> step2 --> step3 --> drain
+    classDef boundary fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
+    classDef step fill:#f0fdf4,stroke:#15803d,color:#14532d
+    class fill,drain boundary
+    class step0,step1,step2,step3 step
+```
+
+例如，Dispatch 1 可以在第 0 块专家计算期间推进，Combine 0 可以在第 1 块专家计算期间推进。实际重叠取决于设备、通信后端和负载，图中的顺序不代表实测耗时。这里的双分块预取与 `num_chunks` 独立，调度可以连续处理任意数量的分块。
+
+
+## 计数与重排
+
+- **通信大小与接收专家 ID**。先统计各块的专家计数，通过一次 AllGather 交换，再一次性取回各块的收发大小和越界 ID 计数。接收专家 ID 可由计数还原，token 交换只传状态或专家输出。固定 `chunk_size` 时，先用一次 AllReduce 对齐各 rank 的分块数，较短的 rank 补空块。
+- **置换与聚合**。通用路径按专家 ID 排序，再按 token 索引累加加权结果。全局专家数不超过 2²⁴ 时用 FP32 作排序键，否则使用整数键。NPU 默认对非空本地块使用融合置换和还原算子，空块走通用路径。
+
+## 反向与重计算
+
+NCCL 和 HCCL 的 AllToAll 在前向由 Start 节点发起、End 节点等待。反向沿相反方向执行，`End.backward` 发起交换，`Start.backward` 等待后才交付输入梯度。每次交换都持有工作句柄以及实际收发张量，等待前保持这些对象存活，包括 `.contiguous()` 生成的临时发送张量。反向是否发生通信与计算重叠取决于 autograd 的实际调度。
+
+启用 `recompute=True` 后，前向按相邻两块建立独立的 checkpoint 区域，末尾剩一块时单独成组。预取留在各组内，触发重计算时完整重放该组，确保每次交换都有对应的等待点。Router 和通信计数在区域外计算。
+
+接入约定见 [integration.md](integration.md)，实测配置与结果见 [results.md](results.md)。
+
+
 
 ## 5. Dispatch 与 Combine 内部做什么
 
