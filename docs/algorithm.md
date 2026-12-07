@@ -66,8 +66,6 @@ Chunk 不会改变专家所在 rank，也不会改变 token 的专家分配。�
 
 Router 在完整本地输入上只执行一次，得到每个 token 的 top-k 专家 ID 和权重。每个分块按全局专家 ID 重排路由，再用支持不等长分片的 AllToAll 发送 token。接收端按本地专家 ID 执行计算。Combine 沿原路径返回专家输出，来源 rank 按路由权重加权求和，并按原 token 顺序拼接各块输出。
 
-同一个 token 的专家选择和权重与整批执行一致。浮点累加顺序和专家内核可能随分块变化，数值对照应同时检查输出、输入梯度、路由器梯度和专家参数梯度。
-
 ```text
 完整输入 [T, H]
       │
@@ -138,50 +136,12 @@ D = Dispatch    E = 本地专家计算    C = Combine    A = 输出聚合
 
 例如：
 
-- Dispatch 1 在 Expert 0 之前启动，可与 Expert 0 重叠；
-- Combine 0 在 Expert 1 之前启动，可与 Expert 1 重叠；
+- Dispatch 1 在 Expert 0 专家计算期间推进，可与 Expert 0 重叠；
+- Combine 0 在 Expert 1 专家计算期间推进，可与 Expert 1 重叠；
 - Dispatch 2 在 Expert 0 完成后预取，可为 Expert 2 提前传输；
 - 流水跨越 pair 边界，不会每两个 Chunk 都重新填充。
 
-第一个 Dispatch 和最后一个 Combine 仍属于流水填充、排空阶段，无法完全消除。通信是否真正被掩盖，还取决于通信时长、专家计算时长以及设备是否能并行推进通信和计算。
-
-
-
-下图以四个分块为例。箭头表示主机提交顺序，框内从上到下执行。
-
-```mermaid
-flowchart TB
-    fill["预取<br/>发起 Dispatch 0、1"]
-    step0["处理第 0 块<br/>等 Dispatch 0 → 专家 0 → 发起 Combine 0<br/>发起 Dispatch 2"]
-    step1["处理第 1 块<br/>等 Dispatch 1 → 专家 1 → 发起 Combine 1<br/>发起 Dispatch 3 → 等 Combine 0 并聚合"]
-    step2["处理第 2 块<br/>等 Dispatch 2 → 专家 2 → 发起 Combine 2<br/>等 Combine 1 并聚合"]
-    step3["处理第 3 块<br/>等 Dispatch 3 → 专家 3 → 发起 Combine 3<br/>等 Combine 2 并聚合"]
-    drain["收尾<br/>等 Combine 3 并聚合"]
-
-    fill --> step0 --> step1 --> step2 --> step3 --> drain
-    classDef boundary fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
-    classDef step fill:#f0fdf4,stroke:#15803d,color:#14532d
-    class fill,drain boundary
-    class step0,step1,step2,step3 step
-```
-
-例如，Dispatch 1 可以在第 0 块专家计算期间推进，Combine 0 可以在第 1 块专家计算期间推进。实际重叠取决于设备、通信后端和负载，图中的顺序不代表实测耗时。这里的双分块预取与 `num_chunks` 独立，调度可以连续处理任意数量的分块。
-
-
-## 计数与重排
-
-- **通信大小与接收专家 ID**。先统计各块的专家计数，通过一次 AllGather 交换，再一次性取回各块的收发大小和越界 ID 计数。接收专家 ID 可由计数还原，token 交换只传状态或专家输出。固定 `chunk_size` 时，先用一次 AllReduce 对齐各 rank 的分块数，较短的 rank 补空块。
-- **置换与聚合**。通用路径按专家 ID 排序，再按 token 索引累加加权结果。全局专家数不超过 2²⁴ 时用 FP32 作排序键，否则使用整数键。NPU 默认对非空本地块使用融合置换和还原算子，空块走通用路径。
-
-## 反向与重计算
-
-NCCL 和 HCCL 的 AllToAll 在前向由 Start 节点发起、End 节点等待。反向沿相反方向执行，`End.backward` 发起交换，`Start.backward` 等待后才交付输入梯度。每次交换都持有工作句柄以及实际收发张量，等待前保持这些对象存活，包括 `.contiguous()` 生成的临时发送张量。反向是否发生通信与计算重叠取决于 autograd 的实际调度。
-
-启用 `recompute=True` 后，前向按相邻两块建立独立的 checkpoint 区域，末尾剩一块时单独成组。预取留在各组内，触发重计算时完整重放该组，确保每次交换都有对应的等待点。Router 和通信计数在区域外计算。
-
-接入约定见 [integration.md](integration.md)，实测配置与结果见 [results.md](results.md)。
-
-
+第一个 Dispatch 和最后一个 Combine 仍属于流水填充、排空阶段，无法完全消除。通信是否真正被掩盖，还取决于通信时长、专家计算时长以及设备是否能并行推进通信和计算。这里的双分块预取与 `num_chunks` 独立，调度可以连续处理任意数量的分块。
 
 ## 5. Dispatch 与 Combine 内部做什么
 
