@@ -167,9 +167,46 @@ DP4/FSDP2、EP4、4K、完整 48 层、连续 12 步：
 
 ## 5. 后续优化路线
 
-### 优先级一：显式反向 Chunk 流水
+以下方向待实现或验证。显存优先时先缩小重计算范围，吞吐优先时先测首次 dispatch 的启动开销。
+发送张量的引用清理可独立验证。是否投入显式反向流水，由反向暴露的通信等待决定。
 
-目标是摆脱对 autograd 偶然调度窗口的依赖：
+### 优先级一：只重算专家内部计算
+
+当前 `recompute=True` 以两个 Chunk 为一组，反向完整回放 permute、dispatch A2A、
+专家计算、combine A2A 和输出归约。各组独立执行，普通前向的跨 pair 预取也未用于此路径。
+实现见 [pair 调度与 checkpoint](../chunk_moe/scheduler.py#L116)。
+
+候选方案是在收到专家输入后，只对专家计算做 checkpoint，继续使用普通前向的连续流水。
+反向重放专家计算可避免额外的前向 dispatch 和 combine，但需跨前反向保留 dispatch 接收后的
+专家输入及对应的路由信息。专家内部若支持更细粒度重算，可进一步只恢复必要的激活。
+同时比较保留激活、整 pair 重算和专家内重算，记录重算前向 A2A 次数、反向耗时、峰值显存、
+输入与路由梯度、专家权重梯度，以及接入 FSDP 时的参数重建顺序。
+
+### 优先级二：缩短首次 dispatch 的准备路径
+
+当前已批量交换所有 Chunk 的专家计数并合并 DtoH，但仍在首次 dispatch 前为每个 Chunk
+用 `repeat_interleave` 展开接收端逐行专家 ID。dispatch 只需要收发 splits，专家执行
+才需要这些 ID。可以保留计数和 splits，在消费对应 Chunk 时展开 ID，让首个 dispatch 更早发出。
+实现见 [路由元数据](../chunk_moe/metadata.py#L117)及[派发与专家执行](../chunk_moe/dispatch.py#L67)。
+
+先测路由到首次 A2A、首个专家开工和稳态前后向的耗时，确认推迟展开没有把等待转移到专家计算前。
+若逐块直方图仍占明显时间，再与固定形状的批量直方图对照，保留非法专家 ID 的跨 rank 一致性检查。
+
+### 优先级三：缩短 dispatch 发送张量的持有期
+
+目前 `ChunkDispatch.states` 和聚合所需的映射、权重存放在同一对象中。dispatch 的
+`wait()` 已清除通信 handle 中的引用，调度仍持有该对象直到 Chunk 完成 combine 和输出聚合。
+将发送张量与聚合状态分开，异步通信继续持有发送张量直到匹配的 `wait()` 完成，调度只保留
+聚合需要的数据。接收张量的生命周期仍由专家、聚合及 autograd 的消费者决定。
+代码见 [ChunkDispatch](../chunk_moe/dispatch.py#L26)和[通信 handle](../chunk_moe/collectives.py#L50)。
+
+用显存时间线检查发送张量何时释放，同时测峰值 allocated 和 reserved 显存。若 autograd
+仍持有同一存储，应计入实际生命周期。这项修改可先于通信 buffer pool 独立验证。
+
+### 优先级四：显式反向 Chunk 流水
+
+当前 Start/End 反向节点只拆分逆向 A2A 的发起与等待。先在 HCCL 时间线上按 Chunk
+测量两者之间实际运行的专家计算，以及首次消费仍需等待的时间。若等待明显，再原型验证以下显式顺序：
 
 ```text
 Chunk i combine_grad 启动
@@ -184,7 +221,7 @@ Chunk i combine_grad 启动
 
 当前 `expert_fn` 只暴露 forward，无法可靠拆分这些阶段。建议先在 HyperParallel 的单一配置中原型验证：N=2、micro-batch=1、grouped-GEMM、无 Chunk pair 重计算，由接入层提供专家反向节点和 FSDP 回调。独立仓库不增加没有实际消费者的 schedule-plan 抽象。
 
-### 优先级二：等长 Chunk 的全局代价感知重排
+### 优先级五：等长 Chunk 的全局代价感知重排
 
 等长只表示原始 token 数相同，不代表通信量或专家计算时间相同。该方案不改变 Chunk 的内容、边界、通信 splits 和输出顺序，只调整执行顺序，让通信密集型 Chunk 与计算密集型 Chunk 搭配。
 
@@ -216,7 +253,7 @@ score(π) =
 
 先对比原始顺序和重排顺序，并单独测量规划器开销。N=2 的空间有限，重点验证 N=4、自然 Router 和 Zipf 倾斜 Router。只有证明重排有效后，才研究动态边界和自适应 Chunk 数。
 
-### 优先级三：fused dispatch/combine
+### 优先级六：fused dispatch/combine
 
 当前路径：
 
@@ -234,13 +271,13 @@ fused dispatch → grouped expert → fused combine
 
 当前容器未安装 `deep_ep`、`deep_ep_ascend` 或 `hybridep`。DeepEP-Ascend 的公开验证栈为 Ascend 950/CANN 9.2，而当前验证环境为 Ascend 910/CANN 9.1，不能直接假设可用或获得相同带宽。后续必须在兼容环境先完成双卡训练数值验证，再进行同配置 benchmark；基础包不能强依赖该后端。
 
-### 优先级四：通信工作区复用
+### 优先级七：通信工作区复用
 
 发送 buffer 在匹配 `wait()` 后可以释放，但接收 buffer 仍可能被专家计算、聚合或 autograd 读取，反向接收 buffer 还必须保留到 Start.backward 返回输入梯度。因此不能在 `wait()` 时统一归还所有 buffer。
 
 当前同步和异步版本的 allocated memory 一致，reserved memory 差异较小，没有证据支持引入复杂的常驻 pool。后续先通过 memory snapshot 确认碎片化，再设计有界、事件驱动且区分发送/接收生命周期的复用机制。
 
-### 优先级五：接入层调度
+### 优先级八：接入层调度
 
 共享专家 overlap 已经在 HyperParallel 中覆盖，不需要重复实现。相邻 micro-batch FWD/BWD overlap 属于 Trainer、FSDP、PP/VPP 上层调度：
 
