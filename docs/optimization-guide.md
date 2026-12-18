@@ -18,7 +18,7 @@ Chunk-MoE 的主要收益已经来自 **N=2 连续前向流水和 grouped-GEMM**
 | Start/End 反向异步边界 | 实验性 | DP8 仅有小幅收益，不等于完整反向流水 |
 | 路由无关常量缓存 | 已实现 | 数值一致，但端到端基本持平 |
 | 共享专家 overlap | 接入框架已有 | 不需要重复实现 |
-| 显式反向调度 | 未实现 | 下一阶段核心研发项 |
+| 显式反向调度 | 双块实验选项 | 成对提交逆向 Combine、延后等待逆向 Dispatch，端到端收益待测 |
 | fused dispatch/combine | 环境未满足 | 暂不接入 |
 | 通信工作区池化 | 暂缓 | 缺少明确收益证据 |
 | micro-batch FWD/BWD overlap | 上层框架功能 | 不属于独立 MoE 层 API |
@@ -205,21 +205,7 @@ DP4/FSDP2、EP4、4K、完整 48 层、连续 12 步：
 
 ### 优先级四：显式反向 Chunk 流水
 
-当前 Start/End 反向节点只拆分逆向 A2A 的发起与等待。先在 HCCL 时间线上按 Chunk
-测量两者之间实际运行的专家计算，以及首次消费仍需等待的时间。若等待明显，再原型验证以下显式顺序：
-
-```text
-Chunk i combine_grad 启动
-    → Chunk i+1 expert backward
-    → Chunk i combine_grad 等待
-    → Chunk i dispatch_grad 启动
-    → 另一个 Chunk 的 expert backward
-    → Chunk i dispatch_grad 等待
-```
-
-进一步拆分 dgrad/wgrad，把 wgrad 放入通信窗口。主要难点是 autograd 图拆分、跨 stream event、参数梯度生命周期和 FSDP unshard/reshard 顺序。
-
-当前 `expert_fn` 只暴露 forward，无法可靠拆分这些阶段。建议先在 HyperParallel 的单一配置中原型验证：N=2、micro-batch=1、grouped-GEMM、无 Chunk pair 重计算，由接入层提供专家反向节点和 FSDP 回调。独立仓库不增加没有实际消费者的 schedule-plan 抽象。
+双块反向调度已接入 `explicit_backward=True`。验证性能时，应在同一负载下对照默认调度，记录逆向 AllToAll 提交至等待之间的专家计算、首次消费时的剩余等待和完整训练步耗时。进一步拆分 dgrad/wgrad 需要专家内核及接入框架配合。
 
 ### 优先级五：等长 Chunk 的全局代价感知重排
 
@@ -307,4 +293,4 @@ micro-batch i+1 forward  ‖  micro-batch i backward
 - 保留负收益、OOM 和拓扑相关结果；
 - 不把通信比例下降直接写成端到端加速，不把异步启动写成通信已经掩盖。
 
-算法见 [algorithm.md](algorithm.md)，接入约定见 [integration.md](integration.md)，结果范围见 [results.md](results.md)。
+算法见 [algorithm.md](algorithm.md)，接入约定见 [integration.md](integration.md)，结果范围见 [chunk_moe.md](chunk_moe.md)。

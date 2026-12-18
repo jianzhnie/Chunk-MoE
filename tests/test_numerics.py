@@ -21,7 +21,7 @@ import torch
 from torch import nn
 
 from chunk_moe import chunk_moe_forward
-from chunk_moe.metadata import peer_expert_id_template
+from chunk_moe.metadata import peer_expert_id_template, token_layout
 from chunk_moe.scheduler import launch_dispatch as real_launch_dispatch
 
 
@@ -229,13 +229,54 @@ def test_generic_aggregation_uses_promoted_dtype():
 
 def test_peer_expert_id_template_is_cached_without_aliasing_results():
     """Constant metadata is reused, while each received-ID result owns new storage."""
-    arguments = (2, 2, 1, torch.int64, torch.device("cpu"))
+    arguments = (2, 2, torch.int64, torch.device("cpu"))
     template = peer_expert_id_template(*arguments)
     assert template is peer_expert_id_template(*arguments)
-    torch.testing.assert_close(template, torch.tensor([2, 3, 2, 3]))
+    torch.testing.assert_close(template, torch.tensor([0, 1, 0, 1]))
 
     counts = torch.tensor([1, 2, 0, 1])
     first = torch.repeat_interleave(template, counts)
     second = torch.repeat_interleave(template, counts)
     assert first.data_ptr() != second.data_ptr()
     torch.testing.assert_close(first, second)
+
+
+@pytest.mark.parametrize(
+    ("ids", "expected_order"),
+    [
+        ([0, 1, 0, 1, 0, 1, 0, 1], None),
+        ([0, 0, 0, 1, 1, 1, 1, 0], [0, 2, 4, 6, 1, 3, 5, 7]),
+    ],
+)
+def test_adaptive_uses_stripes_only_for_lower_peak_load(ids, expected_order):
+    order, ranges = token_layout(torch.tensor(ids).unsqueeze(1), 2, "adaptive", 2, None)
+    if expected_order is None:
+        assert order is None and ranges == [(0, len(ids))]
+    else:
+        assert order.tolist() == expected_order and ranges == [(0, 4), (4, 8)]
+
+
+def test_capacity_selects_before_chunking_and_excludes_dropped_gradients():
+    states = torch.tensor([[1.0], [2.0], [3.0]], requires_grad=True)
+    weights = torch.tensor([[0.25], [0.75], [0.75]], requires_grad=True)
+    scale = nn.Parameter(torch.tensor(2.0))
+    rows = []
+
+    def expert(received, ids):
+        rows.append(ids.numel())
+        return received * scale
+
+    output = chunk_moe_forward(
+        states,
+        router_fn=lambda _: (torch.zeros_like(weights, dtype=torch.long), weights),
+        expert_fn=expert,
+        local_expert_count=2,
+        num_chunks=3,
+        capacity_factor=0.5,
+    )
+    assert sum(rows) == 1
+    torch.testing.assert_close(output.flatten(), torch.tensor([0.0, 3.0, 0.0]))
+    output.sum().backward()
+    torch.testing.assert_close(states.grad.flatten(), torch.tensor([0.0, 1.5, 0.0]))
+    torch.testing.assert_close(weights.grad.flatten(), torch.tensor([0.0, 4.0, 0.0]))
+    torch.testing.assert_close(scale.grad, torch.tensor(1.5))

@@ -84,13 +84,21 @@ def main():
                 parameter.grad = None
             return output.detach(), grads
 
+        alternate_group = dist.new_group()
         expected, expected_grads = run(use_fused_permute=False)
         fused_options = (False, True) if device_type == "npu" else (False,)
         for use_fused_permute in fused_options:
             for options in (
                 {"num_chunks": 2},
+                {"num_chunks": 2, "explicit_backward": True},
                 {"num_chunks": 4},
                 {"num_chunks": 5},
+                {"num_chunks": 5, "padded_exchange": True, "recompute": True},
+                {"num_chunks": 2, "explicit_backward": True, "padded_exchange": True},
+                {"num_chunks": 3, "padded_exchange": True, "alternate_ep_group": alternate_group},
+                {"num_chunks": 5, "chunk_layout": "rotated"},
+                {"num_chunks": 4, "chunk_layout": "striped", "recompute": True},
+                {"num_chunks": 2, "chunk_layout": "adaptive"},
                 {"num_chunks": 2, "recompute": True},
                 {"num_chunks": 4, "recompute": True},
                 {"chunk_size": 3},
@@ -101,6 +109,10 @@ def main():
                 torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
+        expected, expected_grads = run(capacity_factor=0.5)
+        actual, actual_grads = run(num_chunks=2, chunk_layout="adaptive", capacity_factor=0.5, padded_exchange=True)
+        for actual_value, expected_value in zip([actual, *actual_grads], [expected, *expected_grads]):
+            torch.testing.assert_close(actual_value.float().cpu(), expected_value.float().cpu(), **tolerance)
         invalid_indices = indices.clone()
         if rank == 0:
             invalid_indices[0, 0] = 4

@@ -30,12 +30,12 @@ class SynchronousAllToAll(torch.autograd.Function):
         ctx.send_counts = send_counts
         ctx.recv_counts = recv_counts
         ctx.group = group
-        output = inputs.new_empty((sum(recv_counts),) + tuple(inputs.shape[1:]))
+        output = inputs.new_empty((sum(recv_counts) if recv_counts else inputs.shape[0],) + tuple(inputs.shape[1:]))
         dist.all_to_all_single(
             output,
             inputs.contiguous(),
-            output_split_sizes=recv_counts,
-            input_split_sizes=send_counts,
+            output_split_sizes=recv_counts or None,
+            input_split_sizes=send_counts or None,
             group=group,
         )
         return output
@@ -66,19 +66,10 @@ class AsyncAllToAllStart(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, inputs: torch.Tensor, group: Any, output_splits: List[int], input_splits: List[int]):
         """Launch a ragged exchange and retain its work and send buffer."""
-        send = inputs.contiguous()
-        output = inputs.new_empty((sum(output_splits),) + tuple(inputs.shape[1:]))
-        work = dist.all_to_all_single(
-            output,
-            send,
-            output_split_sizes=output_splits,
-            input_split_sizes=input_splits,
-            group=group,
-            async_op=True,
-        )
+        exchange = launch_ragged(inputs, output_splits, input_splits, group)
         ctx.set_materialize_grads(False)
-        ctx.comm = [InFlight(work, send, output)]
-        return ctx.comm, output
+        ctx.comm = [exchange]
+        return ctx.comm, exchange.receive
 
     @staticmethod
     def backward(ctx: Any, grad_comm: Any, grad_output: Optional[torch.Tensor]):
@@ -111,19 +102,23 @@ class AsyncAllToAllEnd(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):
         """Launch the inverse exchange without waiting in this autograd node."""
-        grad_send = grad_output.contiguous()
-        grad_input = grad_output.new_empty((sum(ctx.output_splits),) + tuple(grad_output.shape[1:]))
-        work = dist.all_to_all_single(
-            grad_input,
-            grad_send,
-            output_split_sizes=ctx.output_splits,
-            input_split_sizes=ctx.input_splits,
-            group=ctx.group,
-            async_op=True,
-        )
-        ctx.comm.append(InFlight(work, grad_send, grad_input))
+        ctx.comm.append(launch_ragged(grad_output, ctx.output_splits, ctx.input_splits, ctx.group))
         # The edge schedules Start.backward, which returns the gradient after waiting.
         return None, None, None, None, None
+
+
+def launch_ragged(inputs: torch.Tensor, output_splits: List[int], input_splits: List[int], group: Any) -> InFlight:
+    send = inputs.contiguous()
+    output = inputs.new_empty((sum(output_splits) if output_splits else inputs.shape[0],) + tuple(inputs.shape[1:]))
+    work = dist.all_to_all_single(
+        output,
+        send,
+        output_split_sizes=output_splits or None,
+        input_split_sizes=input_splits or None,
+        group=group,
+        async_op=True,
+    )
+    return InFlight(work, send, output)
 
 
 @dataclass
@@ -169,3 +164,40 @@ def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tens
         exchange.output = output
         return output
     return exchange.output
+
+
+class PairedDispatchStart(torch.autograd.Function):
+    """Defer both input-gradient waits until both inverse dispatches have launched."""
+
+    @staticmethod
+    def forward(ctx: Any, first_states, second_states, first, second, group):
+        ctx.set_materialize_grads(False)
+        ctx.handles = []
+        for states, metadata in ((first_states, first), (second_states, second)):
+            pending = launch_ragged(states, metadata.wire_receive, metadata.wire_send, group)
+            ctx.handles.append([pending])
+        first_handle, second_handle = ctx.handles
+        return first_handle, first_handle[0].receive, second_handle, second_handle[0].receive
+
+    @staticmethod
+    def backward(ctx: Any, *unused):
+        first, second = ctx.handles
+        return first.pop().wait() if first else None, second.pop().wait() if second else None, None, None, None
+
+
+class PairedCombineEnd(torch.autograd.Function):
+    """Launch both inverse combines before autograd can enter either expert."""
+
+    @staticmethod
+    def forward(ctx: Any, first_output, second_output, first, second, group):
+        ctx.exchanges = [(e.comm, e.send_counts, e.receive_counts) for e in (first, second)]
+        ctx.group = group
+        for comm, _, _ in ctx.exchanges:
+            comm.pop().wait()
+        return first_output, second_output
+
+    @staticmethod
+    def backward(ctx: Any, first_grad, second_grad):
+        for (comm, send, receive), grad in zip(ctx.exchanges, (first_grad, second_grad)):
+            comm.append(launch_ragged(grad, send, receive, ctx.group))
+        return None, None, None, None, None

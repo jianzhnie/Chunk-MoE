@@ -14,20 +14,31 @@
 
 """Continuous N=2 Chunk-MoE scheduling."""
 
+import math
 from contextlib import nullcontext
 from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 from torch.utils import checkpoint
 
+from chunk_moe.collectives import PairedCombineEnd, PairedDispatchStart, PendingExchange
 from chunk_moe.dispatch import (
     ChunkDispatch,
     aggregate_chunk,
     launch_dispatch,
+    pad_peers,
     prepare_dispatch,
     run_experts_and_launch_combine,
 )
-from chunk_moe.metadata import ChunkMetadata, ep_group_rank, ep_group_size, prepare_chunk_plan, validate_chunk_options
+from chunk_moe.metadata import (
+    ChunkMetadata,
+    capacity_mask,
+    ep_group_size,
+    prepare_chunk_plan,
+    token_layout,
+    validate_chunk_options,
+)
 
 RouterFn = Callable[[torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
 ExpertFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
@@ -41,6 +52,8 @@ class ChunkInputs(NamedTuple):
     metadata: List[ChunkMetadata]
     global_expert_count: int
     use_fused_permute: bool
+    keep: Optional[torch.Tensor] = None
+    alternate_ep_group: Optional[Any] = None
 
 
 def materialize_chunk_dispatch(inputs: ChunkInputs, index: int) -> ChunkDispatch:
@@ -52,6 +65,7 @@ def materialize_chunk_dispatch(inputs: ChunkInputs, index: int) -> ChunkDispatch
         inputs.metadata[index],
         inputs.global_expert_count,
         inputs.use_fused_permute,
+        None if inputs.keep is None else inputs.keep[start:end],
     )
 
 
@@ -59,7 +73,6 @@ def forward_pipeline(
     inputs: ChunkInputs,
     expert_fn: ExpertFn,
     ep_group: Optional[Any],
-    expert_offset: int,
 ) -> torch.Tensor:
     """Keep one chunk of communication lookahead across pair boundaries."""
     chunk_count = len(inputs.metadata)
@@ -80,7 +93,6 @@ def forward_pipeline(
             states[index],
             dispatches[index],
             expert_fn,
-            expert_offset,
             ep_group,
         )
         if index + 2 < chunk_count:
@@ -117,23 +129,37 @@ def forward_pair(
     inputs: ChunkInputs,
     expert_fn: ExpertFn,
     ep_group: Optional[Any],
-    expert_offset: int,
     index: int,
+    explicit_backward: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Run an independent pair so checkpointing never replays another pair's collectives."""
+    next_group = ep_group if inputs.alternate_ep_group is None else inputs.alternate_ep_group
     has_next = index + 1 < len(inputs.metadata)
     current = materialize_chunk_dispatch(inputs, index)
-    current_states = launch_dispatch(current, ep_group)
     following = None
     next_states = None
-    if has_next:
+    paired = explicit_backward and ep_group_size(ep_group) > 1 and dist.get_backend(ep_group) in ("nccl", "hccl")
+    if paired:
         following = materialize_chunk_dispatch(inputs, index + 1)
-        next_states = launch_dispatch(following, ep_group)
+        m0, m1 = current.metadata, following.metadata
+        h0, x0, h1, x1 = PairedDispatchStart.apply(
+            pad_peers(current.states, m0.send_counts, m0.padded_rows_per_peer),
+            pad_peers(following.states, m1.send_counts, m1.padded_rows_per_peer),
+            m0,
+            m1,
+            ep_group,
+        )
+        current_states = PendingExchange(x0, m0.wire_send, m0.wire_receive, h0)
+        next_states = PendingExchange(x1, m1.wire_send, m1.wire_receive, h1)
+    else:
+        current_states = launch_dispatch(current, ep_group)
+        if has_next:
+            following = materialize_chunk_dispatch(inputs, index + 1)
+            next_states = launch_dispatch(following, next_group)
     current_combined = run_experts_and_launch_combine(
         current_states,
         current,
         expert_fn,
-        expert_offset,
         ep_group,
     )
     next_combined = None
@@ -142,9 +168,13 @@ def forward_pair(
             next_states,
             following,
             expert_fn,
-            expert_offset,
-            ep_group,
+            next_group,
         )
+    if paired and current_combined.output.requires_grad == next_combined.output.requires_grad:
+        current_combined.output, next_combined.output = PairedCombineEnd.apply(
+            current_combined.output, next_combined.output, current_combined, next_combined, ep_group
+        )
+        current_combined.comm = next_combined.comm = None
     start, end = inputs.ranges[index]
     current_output = aggregate_chunk(
         current_combined,
@@ -161,7 +191,7 @@ def forward_pair(
             following,
             end - start,
             inputs.hidden_states.shape[-1],
-            ep_group,
+            next_group,
         )
     return current_output, next_output
 
@@ -170,24 +200,25 @@ def run_forward(
     inputs: ChunkInputs,
     expert_fn: ExpertFn,
     ep_group: Optional[Any],
-    expert_offset: int,
     recompute: bool,
 ) -> torch.Tensor:
-    if not recompute:
-        return forward_pipeline(inputs, expert_fn, ep_group, expert_offset)
+    if not recompute and inputs.alternate_ep_group is None:
+        return forward_pipeline(inputs, expert_fn, ep_group)
     outputs = []
     for index in range(0, len(inputs.metadata), 2):
-        # Replay the full pair so every launch reaches its wait. PyTorch 2.0 always replays fully.
-        with getattr(checkpoint, "set_checkpoint_early_stop", nullcontext)(False):
-            current, following = checkpoint.checkpoint(
-                forward_pair,
-                inputs,
-                expert_fn,
-                ep_group,
-                expert_offset,
-                index,
-                use_reentrant=False,
-            )
+        if recompute:
+            # Replay the full pair so every launch reaches its wait. PyTorch 2.0 always replays fully.
+            with getattr(checkpoint, "set_checkpoint_early_stop", nullcontext)(False):
+                current, following = checkpoint.checkpoint(
+                    forward_pair,
+                    inputs,
+                    expert_fn,
+                    ep_group,
+                    index,
+                    use_reentrant=False,
+                )
+        else:
+            current, following = forward_pair(inputs, expert_fn, ep_group, index)
         outputs.append(current)
         if following is not None:
             outputs.append(following)
@@ -205,6 +236,11 @@ def chunk_moe_forward(
     chunk_size: int = 0,
     recompute: bool = False,
     use_fused_permute: bool = True,
+    explicit_backward: bool = False,
+    chunk_layout: str = "contiguous",
+    capacity_factor: Optional[float] = None,
+    padded_exchange: bool = False,
+    alternate_ep_group: Optional[Any] = None,
 ) -> torch.Tensor:
     """Route once, then execute token chunks with pipelined expert-parallel communication.
 
@@ -223,6 +259,15 @@ def chunk_moe_forward(
         ep_group: Expert-parallel process group. ``None`` selects local EP=1 execution.
         num_chunks: Fixed number of chunks. Zero disables fixed-count chunking.
         chunk_size: Maximum tokens per chunk. Mutually exclusive with ``num_chunks``.
+        alternate_ep_group: Optional second communicator for odd chunks in padded pairs.
+            Must have the same backend and ordered ranks as ep_group.
+        padded_exchange: Pad peer segments to a common width for equal-split AllToAll.
+        capacity_factor: Optional positive multiplier of the mean routes per global expert on this rank.
+            Higher routing weights take priority before chunking.
+        chunk_layout: Contiguous, striped, rank-rotated, or adaptive token layout.
+            Use lowercase names. Adaptive selects between whole-batch and rotated two-chunk layouts.
+        explicit_backward: Schedule both inverse combines before expert backward on NCCL/HCCL.
+            Requires two fixed chunks and recompute=False.
         recompute: Recompute independent pairs during backward.
         use_fused_permute: Use fused token permutation on NPU. Other devices
             always use the generic permutation path.
@@ -234,6 +279,32 @@ def chunk_moe_forward(
         raise ValueError(f"recompute must be a boolean, got {recompute!r}")
     if not isinstance(use_fused_permute, bool):
         raise ValueError(f"use_fused_permute must be a boolean, got {use_fused_permute!r}")
+    if not isinstance(explicit_backward, bool):
+        raise ValueError("explicit_backward must be a boolean")
+    if explicit_backward and (recompute or num_chunks != 2):
+        raise ValueError("explicit_backward requires num_chunks=2 and recompute=False")
+    if chunk_layout not in ("contiguous", "striped", "rotated", "adaptive"):
+        raise ValueError("Unknown chunk_layout")
+    if chunk_layout != "contiguous" and num_chunks < 1:
+        raise ValueError("Non-contiguous layouts require fixed num_chunks")
+    if chunk_layout == "adaptive" and (num_chunks != 2 or explicit_backward):
+        raise ValueError("adaptive requires num_chunks=2 and automatic backward")
+    if alternate_ep_group is not None:
+        if ep_group is None or not padded_exchange or explicit_backward:
+            raise ValueError("alternate_ep_group requires ep_group, padded_exchange=True and automatic backward")
+        if dist.get_process_group_ranks(ep_group) != dist.get_process_group_ranks(
+            alternate_ep_group
+        ) or dist.get_backend(ep_group) != dist.get_backend(alternate_ep_group):
+            raise ValueError("alternate_ep_group must match the EP backend and ordered ranks")
+    if not isinstance(padded_exchange, bool):
+        raise ValueError("padded_exchange must be a boolean")
+    if capacity_factor is not None and (
+        isinstance(capacity_factor, bool)
+        or not isinstance(capacity_factor, (int, float))
+        or not math.isfinite(capacity_factor)
+        or capacity_factor <= 0
+    ):
+        raise ValueError("capacity_factor must be a finite positive number or None")
     validate_chunk_options(num_chunks, chunk_size)
     if isinstance(local_expert_count, bool) or not isinstance(local_expert_count, int) or local_expert_count <= 0:
         raise ValueError("local_expert_count must be a positive integer")
@@ -259,8 +330,25 @@ def chunk_moe_forward(
     if topk_indices.dtype not in (torch.int32, torch.int64):
         raise ValueError("router_fn expert IDs must have dtype int32 or int64")
     ep_size = ep_group_size(ep_group)
-    ep_rank = ep_group_rank(ep_group)
-    plan = prepare_chunk_plan(topk_indices, local_expert_count, ep_group, num_chunks, chunk_size)
+    keep = (
+        None
+        if capacity_factor is None
+        else capacity_mask(topk_indices, topk_weights, local_expert_count * ep_size, capacity_factor)
+    )
+    order, ranges = None, None
+    if chunk_layout != "contiguous":
+        order, ranges = token_layout(
+            topk_indices, num_chunks, chunk_layout, local_expert_count * ep_size, ep_group, keep
+        )
+        if order is not None:
+            if keep is not None:
+                keep = keep[order]
+            flat_states = flat_states[order]
+            topk_indices = topk_indices[order]
+            topk_weights = topk_weights[order]
+    plan = prepare_chunk_plan(
+        topk_indices, local_expert_count, ep_group, num_chunks, chunk_size, ranges, keep, padded_exchange
+    )
     inputs = ChunkInputs(
         flat_states,
         topk_indices,
@@ -269,6 +357,14 @@ def chunk_moe_forward(
         plan.metadata,
         local_expert_count * ep_size,
         use_fused_permute,
+        keep,
+        alternate_ep_group,
     )
-    output = run_forward(inputs, expert_fn, ep_group, ep_rank * local_expert_count, recompute)
+    if explicit_backward:
+        first, second = forward_pair(inputs, expert_fn, ep_group, 0, True)
+        output = torch.cat((first, second), dim=1)
+    else:
+        output = run_forward(inputs, expert_fn, ep_group, recompute)
+    if order is not None:
+        output = output.index_select(1, order.argsort())
     return output.view_as(hidden_states)

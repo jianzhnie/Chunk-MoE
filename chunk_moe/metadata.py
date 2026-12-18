@@ -14,6 +14,7 @@
 
 """Routing metadata shared by all token chunks."""
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, List, Optional, Tuple
@@ -28,7 +29,17 @@ class ChunkMetadata:
 
     send_counts: List[int]
     receive_counts: List[int]
-    received_expert_indices: torch.Tensor
+    peer_expert_ids: torch.Tensor
+    received_expert_counts: torch.Tensor
+    padded_rows_per_peer: Optional[int] = None
+
+    @property
+    def wire_send(self) -> List[int]:
+        return self.send_counts if self.padded_rows_per_peer is None else []
+
+    @property
+    def wire_receive(self) -> List[int]:
+        return self.receive_counts if self.padded_rows_per_peer is None else []
 
 
 @dataclass(frozen=True)
@@ -93,25 +104,94 @@ def exchange_expert_counts(counts: torch.Tensor, ep_group: Optional[Any]) -> tor
     flat_counts = counts.reshape(-1)
     gathered = torch.empty(ep_size * flat_counts.numel(), dtype=counts.dtype, device=counts.device)
     dist.all_gather_into_tensor(gathered, flat_counts, group=ep_group)
-    return gathered.reshape(ep_size, *counts.shape).permute(1, 0, 2)
+    return gathered.reshape(ep_size, *counts.shape).transpose(0, 1)
 
 
 @lru_cache(maxsize=64)
 def peer_expert_id_template(
     local_expert_count: int,
     ep_size: int,
-    ep_rank: int,
     dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
     """Return a read-only peer-major expert ID template for one EP configuration."""
-    expert_offset = ep_rank * local_expert_count
-    return torch.arange(
-        expert_offset,
-        expert_offset + local_expert_count,
-        dtype=dtype,
-        device=device,
-    ).repeat(ep_size)
+    return torch.arange(local_expert_count, dtype=dtype, device=device).repeat(ep_size)
+
+
+def expert_histogram(ids: torch.Tensor, bins: int, keep: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Count into a known-size device buffer without querying the maximum ID."""
+    ids = ids.reshape(-1)
+    increments = torch.ones_like(ids) if keep is None else keep.reshape(-1).to(ids.dtype)
+    return ids.new_zeros(bins).scatter_add_(0, ids, increments)
+
+
+def capacity_mask(ids: torch.Tensor, weights: torch.Tensor, experts: int, factor: float) -> torch.Tensor:
+    """Select the highest-weight routes per expert across this rank's complete input."""
+    flat = ids.reshape(-1).long()
+    cap = math.ceil(min(factor, experts) * flat.numel() / experts)
+    valid = (flat >= 0) & (flat < experts)
+    flat = flat.masked_fill(~valid, experts)
+    by_score = weights.detach().reshape(-1).argsort(descending=True, stable=True)
+    order = by_score[flat[by_score].argsort(stable=True)]
+    counts = expert_histogram(flat, experts + 1)
+    starts = counts.cumsum(0) - counts
+    positions = torch.arange(flat.numel(), device=flat.device) - starts[flat[order]]
+    keep = torch.empty_like(valid)
+    keep[order] = positions < cap
+    # Invalid IDs must reach the shared error bin even if they exceed capacity.
+    return (keep | ~valid).view_as(ids)
+
+
+def token_layout(
+    indices: torch.Tensor,
+    chunks: int,
+    layout: str,
+    experts: int,
+    group: Optional[Any],
+    keep: Optional[torch.Tensor] = None,
+) -> Tuple[Optional[torch.Tensor], List[Tuple[int, int]]]:
+    """Plan local token order while making the adaptive choice collectively."""
+    tokens = indices.shape[0]
+    ranges = chunk_ranges(tokens, chunks, 0)
+    rows = torch.arange(tokens, device=indices.device)
+    contiguous = [rows[start:end] for start, end in ranges]
+    striped = [rows[i::chunks] for i in range(chunks)]
+    rotation = ep_group_rank(group) % chunks
+    if layout == "adaptive":
+        # Keep the histogram width identical on all ranks, including invalid routes.
+        ids = indices.long()
+        ids = ids.masked_fill((ids < 0) | (ids >= experts), experts)
+        loads = torch.stack(
+            [
+                torch.stack(
+                    [expert_histogram(ids[part], experts + 1, None if keep is None else keep[part]) for part in parts]
+                )
+                for parts in (contiguous, striped)
+            ]
+        )
+        # [layout, source rank, chunk, expert]
+        gathered = exchange_expert_counts(loads, group)
+        aligned = torch.stack(
+            [gathered[:, rank].roll(-(rank % chunks), dims=1) for rank in range(ep_group_size(group))], dim=1
+        )
+        costs = aligned.amax(dim=(1, 3)).sum(dim=-1)
+        baseline = gathered[0].amax(dim=(0, 2)).sum()
+        contiguous_cost, striped_cost, baseline_cost = torch.cat((costs, baseline.view(1))).tolist()
+        if min(contiguous_cost, striped_cost) >= baseline_cost:
+            return None, [(0, tokens)]
+        parts = striped if striped_cost < contiguous_cost else contiguous
+    elif layout == "rotated":
+        parts = contiguous
+    else:
+        parts = striped
+        rotation = 0
+    ordered = parts[rotation:] + parts[:rotation]
+    offset = 0
+    ranges = []
+    for part in ordered:
+        ranges.append((offset, offset + part.numel()))
+        offset += part.numel()
+    return torch.cat(ordered), ranges
 
 
 def prepare_chunk_plan(
@@ -120,10 +200,14 @@ def prepare_chunk_plan(
     ep_group: Optional[Any],
     num_chunks: int,
     chunk_size: int,
+    ranges: Optional[List[Tuple[int, int]]] = None,
+    keep: Optional[torch.Tensor] = None,
+    padded_exchange: bool = False,
 ) -> ChunkPlan:
     """Batch expert-count exchange and split downloads for all chunks."""
     token_count = topk_indices.shape[0]
-    ranges = chunk_ranges(token_count, num_chunks, chunk_size)
+    if ranges is None:
+        ranges = chunk_ranges(token_count, num_chunks, chunk_size)
     ranges = align_chunk_ranges(ranges, token_count, chunk_size, topk_indices.device, ep_group)
     ep_size = ep_group_size(ep_group)
     ep_rank = ep_group_rank(ep_group)
@@ -135,7 +219,9 @@ def prepare_chunk_plan(
     count_indices = count_indices.masked_fill(~valid, global_expert_count)
     local_counts = torch.stack(
         [
-            torch.bincount(count_indices[start:end].reshape(-1), minlength=global_expert_count + 1)
+            expert_histogram(
+                count_indices[start:end], global_expert_count + 1, None if keep is None else keep[start:end]
+            )
             for start, end in ranges
         ]
     )
@@ -144,30 +230,30 @@ def prepare_chunk_plan(
     local_received = received_counts[..., expert_offset : expert_offset + local_expert_count]
     receive_counts = local_received.sum(dim=-1)
     invalid_count = received_counts[..., -1].sum().reshape(1)
-    counts_host = torch.cat((send_counts.reshape(-1), receive_counts.reshape(-1), invalid_count)).tolist()
+    host_fields = [send_counts.reshape(-1), receive_counts.reshape(-1)]
+    if padded_exchange:
+        peer_rows = received_counts[..., :-1].reshape(len(ranges), ep_size, ep_size, local_expert_count).sum(-1)
+        host_fields.append(peer_rows.amax(dim=(1, 2)))
+    counts_host = torch.cat([*host_fields, invalid_count]).tolist()
     if counts_host.pop():
         raise ValueError(f"router_fn expert IDs must be in [0, {global_expert_count}) on every EP rank")
     receive_offset = len(ranges) * ep_size
     peer_expert_ids = peer_expert_id_template(
         local_expert_count,
         ep_size,
-        ep_rank,
         topk_indices.dtype,
         topk_indices.device,
     )
     metadata = []
     for index in range(len(ranges)):
         receive_splits = counts_host[receive_offset + index * ep_size : receive_offset + (index + 1) * ep_size]
-        received_indices = torch.repeat_interleave(
-            peer_expert_ids,
-            local_received[index].reshape(-1),
-            output_size=sum(receive_splits),
-        )
         metadata.append(
             ChunkMetadata(
                 send_counts=counts_host[index * ep_size : (index + 1) * ep_size],
                 receive_counts=receive_splits,
-                received_expert_indices=received_indices,
+                padded_rows_per_peer=counts_host[2 * receive_offset + index] if padded_exchange else None,
+                peer_expert_ids=peer_expert_ids,
+                received_expert_counts=local_received[index].reshape(-1),
             )
         )
     return ChunkPlan(ranges, metadata)
