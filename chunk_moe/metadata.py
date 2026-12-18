@@ -153,11 +153,13 @@ def token_layout(
     """Plan local token order while making the adaptive choice collectively."""
     tokens = indices.shape[0]
     ranges = chunk_ranges(tokens, chunks, 0)
+    rotation = ep_group_rank(group) % chunks if layout != "striped" else 0
+    if layout == "rotated" and rotation == 0:
+        return None, ranges
     rows = torch.arange(tokens, device=indices.device)
-    contiguous = [rows[start:end] for start, end in ranges]
-    striped = [rows[i::chunks] for i in range(chunks)]
-    rotation = ep_group_rank(group) % chunks
     if layout == "adaptive":
+        contiguous = [rows[start:end] for start, end in ranges]
+        striped = [rows[i::chunks] for i in range(chunks)]
         # Keep the histogram width identical on all ranks, including invalid routes.
         ids = indices.long()
         ids = ids.masked_fill((ids < 0) | (ids >= experts), experts)
@@ -179,12 +181,13 @@ def token_layout(
         contiguous_cost, striped_cost, baseline_cost = torch.cat((costs, baseline.view(1))).tolist()
         if min(contiguous_cost, striped_cost) >= baseline_cost:
             return None, [(0, tokens)]
+        if contiguous_cost <= striped_cost and rotation == 0:
+            return None, ranges
         parts = striped if striped_cost < contiguous_cost else contiguous
     elif layout == "rotated":
-        parts = contiguous
+        parts = [rows[start:end] for start, end in ranges]
     else:
-        parts = striped
-        rotation = 0
+        parts = [rows[i::chunks] for i in range(chunks)]
     ordered = parts[rotation:] + parts[:rotation]
     offset = 0
     ranges = []

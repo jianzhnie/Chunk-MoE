@@ -9,14 +9,14 @@ This repository contains only the MoE-layer algorithm. It does not include a tra
 ## Features
 
 - Continuous N=2 forward pipeline with dispatch prefetch and delayed combine waits.
-- One batched expert-count exchange and one host transfer for all chunks.
+- One batched expert-count exchange and one host transfer for all chunks in the default layout.
 - Fused NPU token permute/unpermute and FP32 expert-ID sort keys when exactly representable.
 - Differentiable asynchronous AllToAll on NCCL and HCCL, with a synchronous fallback on other backends.
 - Optional independent-pair activation recomputation.
 - Start/End autograd boundaries for asynchronous backward exchanges.
 - EP=1 execution without distributed initialization.
 
-Backward asynchronous execution is experimental: its benefit depends on the independent work that autograd schedules between launch and wait. It is not a full explicit backward pipeline.
+By default, autograd schedules the inverse exchanges. The optional two-chunk backward schedule launches both inverse combines before expert backward. The amount of overlap depends on the backend and workload.
 
 ## Installation
 
@@ -69,8 +69,13 @@ The API accepts `[T, H]` and `[B, S, H]` inputs and returns the same shape. The 
 | `num_chunks` | Fixed number of chunks, including empty trailing chunks when necessary. `0` disables fixed-count chunking. |
 | `chunk_size` | Maximum tokens per chunk. Ranks are aligned to the same number of collective calls. |
 | `recompute` | Recompute independent pairs during backward. Disabled by default. |
-| `use_fused_permute` | Use fused token permute/unpermute on NPU. Enabled by default; other devices use generic permutation. |
+| `use_fused_permute` | Enable fused token permute/unpermute for nonempty NPU chunks when capacity is unlimited (default: enabled). |
 | `ep_group` | Torch distributed EP process group. `None` means EP=1. |
+| `chunk_layout` | Default: `"contiguous"`. Fixed-count chunks also support `"striped"` and `"rotated"`. With two chunks, `"adaptive"` compares route counts and may select whole-batch execution. |
+| `capacity_factor` | Default: `None` (keep all routes). A positive factor caps routes per expert on each source rank before chunking, keeping the highest weights. |
+| `padded_exchange` | Pad peer segments to a common width for equal-split AllToAll. Disabled by default. |
+| `alternate_ep_group` | Optional second group for odd chunks in padded pairs. Both groups must have the same backend and ordered ranks. Requires automatic backward. |
+| `explicit_backward` | Experimental paired inverse exchanges on NCCL/HCCL. Requires `num_chunks=2`, `recompute=False`, and a non-adaptive layout. Disabled by default. |
 
 `num_chunks` and `chunk_size` are mutually exclusive. With both set to zero, the MoE layer executes as one chunk. N=2 is the recommended starting point; increasing N can add enough indexing, scheduling, and memory overhead to cancel communication gains.
 

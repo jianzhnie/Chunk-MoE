@@ -275,6 +275,7 @@ def chunk_moe_forward(
     Returns:
         Weighted expert output with the same shape as ``hidden_states``.
     """
+    validate_chunk_options(num_chunks, chunk_size)
     if not isinstance(recompute, bool):
         raise ValueError(f"recompute must be a boolean, got {recompute!r}")
     if not isinstance(use_fused_permute, bool):
@@ -305,7 +306,6 @@ def chunk_moe_forward(
         or capacity_factor <= 0
     ):
         raise ValueError("capacity_factor must be a finite positive number or None")
-    validate_chunk_options(num_chunks, chunk_size)
     if isinstance(local_expert_count, bool) or not isinstance(local_expert_count, int) or local_expert_count <= 0:
         raise ValueError("local_expert_count must be a positive integer")
     original_shape = hidden_states.shape
@@ -366,5 +366,5 @@ def chunk_moe_forward(
     else:
         output = run_forward(inputs, expert_fn, ep_group, recompute)
     if order is not None:
-        output = output.index_select(1, order.argsort())
+        output = torch.empty_like(output).index_copy_(1, order, output)
     return output.view_as(hidden_states)

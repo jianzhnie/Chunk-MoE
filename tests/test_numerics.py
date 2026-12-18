@@ -64,6 +64,8 @@ def run_case(hidden, router_weight, experts, indices, **options):
         {"num_chunks": 4},
         {"num_chunks": 5},
         {"num_chunks": 9},
+        {"num_chunks": 3, "chunk_layout": "striped"},
+        {"num_chunks": 4, "chunk_layout": "rotated"},
         {"chunk_size": 3},
         {"num_chunks": 2, "recompute": True},
         {"num_chunks": 4, "recompute": True},
@@ -158,6 +160,7 @@ def test_invalid_options_raise_value_error():
         {"chunk_size": -1},
         {"num_chunks": 2, "chunk_size": 3},
         {"num_chunks": True},
+        {"num_chunks": "2", "chunk_layout": "rotated"},
         {"recompute": 1},
         {"use_fused_permute": 1},
     ):

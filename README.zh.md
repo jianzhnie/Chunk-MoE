@@ -9,14 +9,14 @@ Chunk-MoE 是一个轻量级 PyTorch 库，用于在专家并行 Mixture-of-Expe
 ## 特性
 
 - N=2 连续前向流水，支持 dispatch 预取和延迟 combine 等待。
-- 所有 Chunk 合并为一次专家计数交换和一次主机侧传输。
+- 默认布局将所有块的专家计数合并交换，并一次取回收发大小。
 - 支持 fused NPU token permute/unpermute，并在整数可精确表示时使用 FP32 专家 ID 排序键。
 - NCCL 和 HCCL 上提供可微异步 AllToAll，其他后端使用同步路径。
 - 可选的独立 pair 激活重计算。
 - 基于 Start/End autograd 边界的反向异步交换。
 - 无需初始化分布式即可执行本地 EP=1。
 
-反向异步执行目前属于实验能力：收益取决于 autograd 在启动和等待之间实际调度的独立计算，不等同于完整的显式反向流水。
+默认由 autograd 调度逆向通信。可选的双块显式反向调度先发起两块的逆向 Combine，再执行专家反向。实际重叠程度取决于后端和负载。
 
 ## 安装
 
@@ -69,8 +69,13 @@ API 接受 `[T, H]` 和 `[B, S, H]` 输入，并保持输出形状不变。Route
 | `num_chunks` | 固定 Chunk 数，必要时包含末尾空 Chunk。`0` 表示不按固定数量分块。 |
 | `chunk_size` | 每个 Chunk 的最大 token 数。所有 rank 对齐集合通信调用次数。 |
 | `recompute` | 反向时重计算独立 pair，默认关闭。 |
-| `use_fused_permute` | 在 NPU 上使用 fused token permute/unpermute，默认开启；其他设备使用通用重排路径。 |
+| `use_fused_permute` | 默认开启。NPU 上未限制路由容量的非空块可使用融合置换与还原。 |
 | `ep_group` | Torch distributed 专家并行进程组，`None` 表示 EP=1。 |
+| `chunk_layout` | 默认 `"contiguous"`。固定块数时支持交错布局 `"striped"` 和按 rank 轮转的 `"rotated"`。两块时可用 `"adaptive"` 比较路由计数，并可能选择整批执行。 |
+| `capacity_factor` | 默认 `None`，保留全部路由。设为正数后，每个来源 rank 在分块前按权重为各专家保留容量内的路由。 |
+| `padded_exchange` | 将 peer 分片补齐至相同宽度后执行等长 AllToAll，默认关闭。 |
+| `alternate_ep_group` | 等长通信时供奇数编号块使用的可选进程组。两个组的后端及有序成员须一致，配合自动反向调度使用。 |
+| `explicit_backward` | 在 NCCL/HCCL 上成对调度逆向通信，默认关闭。要求固定两块、关闭 pair 重计算且使用非自适应布局。 |
 
 `num_chunks` 和 `chunk_size` 互斥。两者均为零时，整个 MoE 层作为单个 Chunk 执行。建议从 N=2 开始；继续增加 N 可能因索引、调度和显存开销抵消通信收益。
 

@@ -71,7 +71,7 @@ def prepare_dispatch(
 
 
 def pad_peers(states: torch.Tensor, counts: list[int], width: Optional[int]) -> torch.Tensor:
-    if width is None:
+    if width is None or sum(counts) == len(counts) * width:
         return states
     return torch.cat(
         [torch.nn.functional.pad(part, (0, 0, 0, width - count)) for part, count in zip(states.split(counts), counts)]
@@ -79,7 +79,7 @@ def pad_peers(states: torch.Tensor, counts: list[int], width: Optional[int]) -> 
 
 
 def unpad_peers(states: torch.Tensor, counts: list[int], width: Optional[int]) -> torch.Tensor:
-    if width is None:
+    if width is None or sum(counts) == len(counts) * width:
         return states
     return torch.cat([states.narrow(0, peer * width, count) for peer, count in enumerate(counts)])
 
