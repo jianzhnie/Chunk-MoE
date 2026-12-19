@@ -15,6 +15,7 @@
 """Two-rank numerical check; run directly with torchrun, not a training script."""
 
 import os
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -109,6 +110,19 @@ def main():
                 torch.testing.assert_close(actual.float().cpu(), expected.float().cpu(), **tolerance)
                 for actual_grad, expected_grad in zip(actual_grads, expected_grads):
                     torch.testing.assert_close(actual_grad.float().cpu(), expected_grad.float().cpu(), **tolerance)
+        if backend == "gloo":
+            # Exercise real asynchronous work handles against the synchronous reference.
+            with patch("chunk_moe.collectives.uses_async_exchange", return_value=True):
+                for options in (
+                    {"num_chunks": 5},
+                    {"num_chunks": 2, "explicit_backward": True},
+                    {"num_chunks": 2, "explicit_backward": True, "padded_exchange": True},
+                    {"chunk_size": 3, "recompute": True},
+                ):
+                    actual, actual_grads = run(**options)
+                    torch.testing.assert_close(actual, expected, **tolerance)
+                    for grad, reference in zip(actual_grads, expected_grads):
+                        torch.testing.assert_close(grad, reference, **tolerance)
         expected, expected_grads = run(capacity_factor=0.5)
         actual, actual_grads = run(num_chunks=2, chunk_layout="adaptive", capacity_factor=0.5, padded_exchange=True)
         for actual_value, expected_value in zip([actual, *actual_grads], [expected, *expected_grads]):

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Continuous N=2 Chunk-MoE scheduling."""
+"""Continuous and paired Chunk-MoE scheduling."""
 
 import math
+from collections import deque
 from contextlib import nullcontext
 from typing import Any, Callable, List, NamedTuple, Optional, Tuple
 
@@ -22,7 +23,8 @@ import torch
 import torch.distributed as dist
 from torch.utils import checkpoint
 
-from chunk_moe.collectives import PairedCombineEnd, PairedDispatchStart, PendingExchange
+from chunk_moe import collectives
+from chunk_moe.collectives import PendingExchange
 from chunk_moe.dispatch import (
     ChunkDispatch,
     aggregate_chunk,
@@ -76,53 +78,33 @@ def forward_pipeline(
 ) -> torch.Tensor:
     """Keep one chunk of communication lookahead across pair boundaries."""
     chunk_count = len(inputs.metadata)
-    dispatches = [None] * chunk_count
-    states = [None] * chunk_count
-    combined = [None] * chunk_count
+    ready = deque()
 
     def prefetch(index: int) -> None:
-        dispatches[index] = materialize_chunk_dispatch(inputs, index)
-        states[index] = launch_dispatch(dispatches[index], ep_group)
+        dispatch = materialize_chunk_dispatch(inputs, index)
+        ready.append((dispatch, launch_dispatch(dispatch, ep_group)))
 
-    prefetch(0)
-    if chunk_count > 1:
-        prefetch(1)
+    def finish(index: int, combined: PendingExchange, dispatch: ChunkDispatch) -> torch.Tensor:
+        start, end = inputs.ranges[index]
+        return aggregate_chunk(combined, dispatch, end - start, inputs.hidden_states.shape[-1], ep_group)
+
+    for index in range(min(2, chunk_count)):
+        prefetch(index)
+
     outputs = []
+    previous = None
     for index in range(chunk_count):
-        combined[index] = run_experts_and_launch_combine(
-            states[index],
-            dispatches[index],
-            expert_fn,
-            ep_group,
-        )
+        dispatch, states = ready.popleft()
+        combined = run_experts_and_launch_combine(states, dispatch, expert_fn, ep_group)
+        del states
         if index + 2 < chunk_count:
             prefetch(index + 2)
-        if index > 0:
-            previous = index - 1
-            start, end = inputs.ranges[previous]
-            outputs.append(
-                aggregate_chunk(
-                    combined[previous],
-                    dispatches[previous],
-                    end - start,
-                    inputs.hidden_states.shape[-1],
-                    ep_group,
-                )
-            )
-            combined[previous] = None
-            states[previous] = None
-            dispatches[previous] = None
-    start, end = inputs.ranges[-1]
-    outputs.append(
-        aggregate_chunk(
-            combined[-1],
-            dispatches[-1],
-            end - start,
-            inputs.hidden_states.shape[-1],
-            ep_group,
-        )
-    )
-    return torch.cat(outputs, dim=1)
+        if previous is not None:
+            outputs.append(finish(index - 1, *previous))
+        previous = combined, dispatch
+
+    outputs.append(finish(chunk_count - 1, *previous))
+    return torch.cat(outputs, dim=1) if chunk_count > 1 else outputs[0]
 
 
 def forward_pair(
@@ -138,11 +120,11 @@ def forward_pair(
     current = materialize_chunk_dispatch(inputs, index)
     following = None
     next_states = None
-    paired = explicit_backward and ep_group_size(ep_group) > 1 and dist.get_backend(ep_group) in ("nccl", "hccl")
+    paired = explicit_backward and ep_group_size(ep_group) > 1 and collectives.uses_async_exchange(ep_group)
     if paired:
         following = materialize_chunk_dispatch(inputs, index + 1)
         m0, m1 = current.metadata, following.metadata
-        h0, x0, h1, x1 = PairedDispatchStart.apply(
+        h0, x0, h1, x1 = collectives.PairedDispatchStart.apply(
             pad_peers(current.states, m0.send_counts, m0.padded_rows_per_peer),
             pad_peers(following.states, m1.send_counts, m1.padded_rows_per_peer),
             m0,
@@ -171,7 +153,7 @@ def forward_pair(
             next_group,
         )
     if paired and current_combined.output.requires_grad == next_combined.output.requires_grad:
-        current_combined.output, next_combined.output = PairedCombineEnd.apply(
+        current_combined.output, next_combined.output = collectives.PairedCombineEnd.apply(
             current_combined.output, next_combined.output, current_combined, next_combined, ep_group
         )
         current_combined.comm = next_combined.comm = None

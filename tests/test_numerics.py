@@ -22,6 +22,7 @@ from torch import nn
 
 from chunk_moe import chunk_moe_forward
 from chunk_moe.metadata import peer_expert_id_template, token_layout
+from chunk_moe.scheduler import aggregate_chunk as real_aggregate_chunk
 from chunk_moe.scheduler import launch_dispatch as real_launch_dispatch
 
 
@@ -138,7 +139,14 @@ def test_pipeline_prefetches_before_expert_compute():
         events.append("experts")
         return experts(states, expert_indices)
 
-    with patch("chunk_moe.scheduler.launch_dispatch", side_effect=tracked_launch):
+    def tracked_aggregate(*args):
+        events.append("aggregate")
+        return real_aggregate_chunk(*args)
+
+    with (
+        patch("chunk_moe.scheduler.launch_dispatch", new=tracked_launch),
+        patch("chunk_moe.scheduler.aggregate_chunk", new=tracked_aggregate),
+    ):
         chunk_moe_forward(
             hidden,
             router_fn=lambda _: (indices, weights),
@@ -146,7 +154,20 @@ def test_pipeline_prefetches_before_expert_compute():
             local_expert_count=4,
             num_chunks=4,
         )
-    assert events[:4] == ["dispatch", "dispatch", "experts", "dispatch"]
+    assert events == [
+        "dispatch",
+        "dispatch",
+        "experts",
+        "dispatch",
+        "experts",
+        "dispatch",
+        "aggregate",
+        "experts",
+        "aggregate",
+        "experts",
+        "aggregate",
+        "aggregate",
+    ]
 
 
 def test_invalid_options_raise_value_error():

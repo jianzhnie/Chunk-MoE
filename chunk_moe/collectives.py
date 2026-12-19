@@ -131,6 +131,11 @@ class PendingExchange:
     comm: Optional[list[InFlight]] = None
 
 
+def uses_async_exchange(group: Any) -> bool:
+    """Select the asynchronous autograd path for a multi-rank group."""
+    return dist.get_backend(group) in ("nccl", "hccl")
+
+
 def launch_exchange(
     inputs: torch.Tensor,
     output_splits: List[int],
@@ -140,20 +145,17 @@ def launch_exchange(
     """Launch an asynchronous exchange on NCCL/HCCL and a synchronous one elsewhere."""
     if group is None or dist.get_world_size(group=group) == 1:
         return PendingExchange(inputs, input_splits, output_splits)
-    pending = PendingExchange(inputs, input_splits, output_splits)
-    if dist.get_backend(group) in ("nccl", "hccl"):
+    if uses_async_exchange(group):
         comm, output = AsyncAllToAllStart.apply(inputs, group, output_splits, input_splits)
-        pending.comm = comm
-        pending.output = output
-    else:
-        pending.output = SynchronousAllToAll.apply(inputs, input_splits, output_splits, group)
-    return pending
+        return PendingExchange(output, input_splits, output_splits, comm)
+    output = SynchronousAllToAll.apply(inputs, input_splits, output_splits, group)
+    return PendingExchange(output, input_splits, output_splits)
 
 
 def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tensor:
     """Wait at the consumer and attach the inverse exchange to autograd."""
     if exchange.comm is not None:
-        output = AsyncAllToAllEnd.apply(
+        exchange.output = AsyncAllToAllEnd.apply(
             exchange.comm,
             exchange.output,
             group,
@@ -161,8 +163,6 @@ def wait_exchange(exchange: PendingExchange, group: Optional[Any]) -> torch.Tens
             exchange.send_counts,
         )
         exchange.comm = None
-        exchange.output = output
-        return output
     return exchange.output
 
 

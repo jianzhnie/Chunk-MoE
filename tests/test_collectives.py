@@ -17,8 +17,10 @@
 from unittest.mock import Mock, patch
 from weakref import ref
 
+import pytest
 import torch
 
+from chunk_moe import chunk_moe_forward
 from chunk_moe.collectives import AsyncAllToAllEnd, AsyncAllToAllStart
 
 
@@ -52,3 +54,58 @@ def test_backward_launches_before_matching_wait_and_releases_buffer():
     assert work.wait.call_count == 2
     assert comm == []
     assert launches == [True, True]
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_paired_backward_launch_order(monkeypatch, padded):
+    """Both inverse combines precede expert gradients and both dispatches precede their waits."""
+    events = []
+    states = torch.arange(6, dtype=torch.float32).view(3, 2).requires_grad_()
+    weights = torch.ones(3, 1, requires_grad=True)
+    scale = torch.tensor(2.0, requires_grad=True)
+
+    def gather(output, counts, group):
+        # Only rank zero has tokens, all routed to its own expert.
+        output.zero_()
+        output[: counts.numel()].copy_(counts)
+
+    def exchange(output, inputs, **kwargs):
+        assert kwargs["async_op"]
+        events.append("launch")
+
+        def wait():
+            events.append("wait")
+            output.copy_(inputs)
+
+        return Mock(wait=wait)
+
+    def experts(rows, indices):
+        result = rows * scale
+        result.register_hook(lambda grad: events.append("expert"))
+        return result
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "hccl")
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    output = chunk_moe_forward(
+        states,
+        router_fn=lambda _: (torch.zeros_like(weights, dtype=torch.long), weights),
+        expert_fn=experts,
+        local_expert_count=1,
+        ep_group=object(),
+        num_chunks=2,
+        explicit_backward=True,
+        padded_exchange=padded,
+    )
+    torch.testing.assert_close(output, states * 2)
+    events.clear()
+    output.sum().backward()
+    assert events[:2] == ["launch", "launch"]
+    assert events[-2:] == ["wait", "wait"]
+    assert events.count("launch") == events.count("wait") == 4
+    assert events.count("expert") == 2
+    torch.testing.assert_close(states.grad, torch.full_like(states, 2))
+    torch.testing.assert_close(weights.grad, (states * 2).sum(1, keepdim=True))
+    torch.testing.assert_close(scale.grad, states.sum())
