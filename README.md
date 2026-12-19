@@ -2,39 +2,26 @@
 
 **English** | [中文](README.zh.md)
 
-Chunk-MoE is a small PyTorch library for pipelined token-chunk execution in expert-parallel Mixture-of-Experts (MoE) layers. It schedules dispatch and combine AllToAll exchanges around adjacent chunks' expert computation and preserves whole-batch routing semantics.
-
-This repository contains only the MoE-layer algorithm. It does not include a trainer, datasets, model definitions, or a distributed training launcher.
-
-## Features
-
-- Continuous N=2 forward pipeline with dispatch prefetch and delayed combine waits.
-- One batched expert-count exchange and one host transfer for all chunks in the default layout.
-- Fused NPU token permute/unpermute and FP32 expert-ID sort keys when exactly representable.
-- Differentiable asynchronous AllToAll on NCCL and HCCL, with a synchronous fallback on other backends.
-- Optional independent-pair activation recomputation.
-- Start/End autograd boundaries for asynchronous backward exchanges.
-- EP=1 execution without distributed initialization.
-
-By default, autograd schedules the inverse exchanges. The optional two-chunk backward schedule launches both inverse combines before expert backward. The amount of overlap depends on the backend and workload.
+Chunk-MoE schedules a PyTorch mixture-of-experts (MoE) layer across an expert-parallel (EP) group. You supply the router and local experts. The router runs once per local batch, then Chunk-MoE splits tokens so that one chunk's AllToAll exchange can overlap another chunk's expert computation.
 
 ## Installation
 
-```bash
-pip install .
-```
+Run from the repository root with Python 3.9+ and PyTorch 2.0+.
 
-Python 3.9+ and PyTorch 2.0+ are required. No framework-specific model package is required.
+```bash
+python -m pip install .
+```
 
 ## Minimal integration
 
-The caller supplies the router and expert functions. This example runs locally and computes input, router, and expert gradients.
+This CPU example routes seven tokens to two of four experts each. With `num_chunks=2`, the first chunk contains four tokens and the second contains three. It runs locally without distributed initialization.
 
 ```python
 import torch
 
 from chunk_moe import chunk_moe_forward
 
+torch.manual_seed(0)
 hidden_states = torch.randn(7, 8, requires_grad=True)
 router_weight = torch.nn.Parameter(torch.randn(4, 8))
 expert_weights = torch.nn.Parameter(torch.randn(4, 8, 8))
@@ -58,52 +45,60 @@ output = chunk_moe_forward(
     num_chunks=2,
 )
 output.square().mean().backward()
-```
 
-The API accepts `[T, H]` and `[B, S, H]` inputs and returns the same shape. The router runs once on the flattened local input. For expert parallelism, pass the process group as `ep_group` and supply the experts owned by the local rank.
+assert output.shape == hidden_states.shape
+assert all(t.grad is not None for t in (hidden_states, router_weight, expert_weights))
+```
 
 ## Options
 
-| Argument | Meaning |
-| --- | --- |
-| `num_chunks` | Fixed number of chunks, including empty trailing chunks when necessary. `0` disables fixed-count chunking. |
-| `chunk_size` | Maximum tokens per chunk. Ranks are aligned to the same number of collective calls. |
-| `recompute` | Recompute independent pairs during backward. Disabled by default. |
-| `use_fused_permute` | Enable fused token permute/unpermute for nonempty NPU chunks when capacity is unlimited (default: enabled). |
-| `ep_group` | Torch distributed EP process group. `None` means EP=1. |
-| `chunk_layout` | Default: `"contiguous"`. Fixed-count chunks also support `"striped"` and `"rotated"`. With two chunks, `"adaptive"` compares route counts and may select whole-batch execution. |
-| `capacity_factor` | Default: `None` (keep all routes). A positive factor caps routes per expert on each source rank before chunking, keeping the highest weights. |
-| `padded_exchange` | Pad peer segments to a common width for equal-split AllToAll. Disabled by default. |
-| `alternate_ep_group` | Optional second group for odd chunks in padded pairs. Both groups must have the same backend and ordered ranks. Requires automatic backward. |
-| `explicit_backward` | Experimental paired inverse exchanges on NCCL/HCCL. Requires `num_chunks=2`, `recompute=False`, and a non-adaptive layout. Disabled by default. |
+`chunk_moe_forward` accepts `hidden_states` of shape `[T, H]` or `[B, S, H]` and returns the same shape. Pass all other arguments by keyword. For 3D inputs, the router sees `T = B × S` rows.
 
-`num_chunks` and `chunk_size` are mutually exclusive. With both set to zero, the MoE layer executes as one chunk. N=2 is the recommended starting point; increasing N can add enough indexing, scheduling, and memory overhead to cancel communication gains.
+Here `H` is the hidden size, `K` is the number of experts selected per token, and `R` is the number of routed rows received by this rank for one chunk.
+
+| Required keyword | Contract |
+| --- | --- |
+| `router_fn` | Takes `[T, H]`. Returns global expert IDs (`int32` or `int64`) followed by weights, both shaped `[T, K]` on the input device with `K > 0`. |
+| `expert_fn` | Takes `[R, H]` received rows and `[R]` zero-based local expert IDs. Returns `[R, H]` in the same row order, including when `R=0`. |
+| `local_expert_count` | Positive integer giving the number of experts on each EP rank. |
+
+`num_chunks` and `chunk_size` are nonnegative integers. At most one can be positive. Both default to zero, which processes the local batch as one chunk.
+
+| Optional keyword | Default | Behavior |
+| --- | --- | --- |
+| `ep_group` | `None` | Run locally (EP=1). Pass a process group for distributed routing. NCCL and HCCL use asynchronous exchanges. Other backends use synchronous exchanges. |
+| `num_chunks` | `0` | Request a fixed number of chunks, including empty chunks when needed. |
+| `chunk_size` | `0` | Limit tokens per chunk. Ranks with fewer chunks participate with empty chunks. |
+| `recompute` | `False` | Checkpoint adjacent chunks in pairs. A final unpaired chunk gets its own checkpoint. |
+| `use_fused_permute` | `True` | Use fused permutation and restoration for nonempty NPU chunks when `capacity_factor=None`. |
+| `explicit_backward` | `False` | Pair inverse exchanges on NCCL/HCCL. Requires `num_chunks=2`, `recompute=False`, a non-adaptive layout and `alternate_ep_group=None`. |
+| `chunk_layout` | `"contiguous"` | `"striped"` and `"rotated"` require a positive `num_chunks`. `"adaptive"` requires `num_chunks=2` and may fall back to a single chunk. |
+| `capacity_factor` | `None` | Keep all routes by default. A finite positive factor limits routes per expert on each source rank, keeping the highest weights. |
+| `padded_exchange` | `False` | Pad peer segments to equal lengths for AllToAll. |
+| `alternate_ep_group` | `None` | Use a second group for odd-numbered chunks. Requires `ep_group`, matching backend and rank order, `padded_exchange=True` and `explicit_backward=False`. |
 
 ## Validation
 
-Install the development dependencies with `pip install -e '.[test]'`.
+The local tests compare outputs and gradients against a direct whole-batch calculation. The two-rank check uses the single-chunk EP path as its reference and runs on CPU/Gloo by default.
 
 ```bash
-pytest -q
-
-# Optional two-rank numerical check, not a training run.
+python -m pip install -e '.[test]'
+python -m pytest -q
 torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
+```
 
-# On Ascend, select devices and the backend through the environment.
+For two Ascend devices with `torch_npu` and HCCL, run the distributed check with the NPU backend.
+
+```bash
 CHUNK_MOE_DEVICE=npu torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 ```
 
-Local tests compare outputs and input, router, and expert gradients against a direct whole-batch implementation. The two-rank check uses the one-chunk EP path as its reference and exercises uneven token counts, empty chunks, fixed-size alignment, recomputation, and invalid expert IDs.
-
 ## Documentation
 
-- [Algorithm and implementation](docs/algorithm.md)
-- [Integration contract](docs/integration.md)
-- [Measured results and limitations](docs/chunk_moe.md)
-- [Coding style](docs/coding-style.md)
-- [Contributing](CONTRIBUTING.md)
-
-The production HyperParallel integration is developed separately in [mindspore-ai/hyper-parallel#1833](https://github.com/mindspore-ai/hyper-parallel/pull/1833).
+- [Integration guide](docs/integration.md) (Chinese) covers expert ownership, routing limits and compatible options.
+- [Algorithm](docs/algorithm.md) (Chinese) shows the four-chunk forward schedule and explains backward communication.
+- [HyperParallel benchmarks](docs/chunk_moe.md) (Chinese) report Ascend layer latency and Qwen3-30B-A3B training results.
+- [Contributing](CONTRIBUTING.md) · [Coding style](docs/coding-style.md)
 
 ## License
 

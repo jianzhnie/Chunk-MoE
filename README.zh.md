@@ -2,39 +2,26 @@
 
 [English](README.md) | **中文**
 
-Chunk-MoE 是一个轻量级 PyTorch 库，用于在专家并行 Mixture-of-Experts（MoE）层中执行 token 分块流水。它围绕相邻 Chunk 的专家计算调度 dispatch/combine AllToAll 通信，同时保持完整输入上的路由语义。
-
-本仓库只包含 MoE 层算法，不包含 Trainer、数据集、模型定义或分布式训练启动框架。
-
-## 特性
-
-- N=2 连续前向流水，支持 dispatch 预取和延迟 combine 等待。
-- 默认布局将所有块的专家计数合并交换，并一次取回收发大小。
-- 支持 fused NPU token permute/unpermute，并在整数可精确表示时使用 FP32 专家 ID 排序键。
-- NCCL 和 HCCL 上提供可微异步 AllToAll，其他后端使用同步路径。
-- 可选的独立 pair 激活重计算。
-- 基于 Start/End autograd 边界的反向异步交换。
-- 无需初始化分布式即可执行本地 EP=1。
-
-默认由 autograd 调度逆向通信。可选的双块显式反向调度先发起两块的逆向 Combine，再执行专家反向。实际重叠程度取决于后端和负载。
+Chunk-MoE 为 PyTorch 混合专家（MoE）层调度专家并行（EP）通信。调用方提供路由器和本地专家。路由器对本地整批输入执行一次，随后按 token 分块，让一个块的 AllToAll 通信有机会与相邻块的专家计算重叠。
 
 ## 安装
 
-```bash
-pip install .
-```
+在仓库根目录执行安装命令。环境要求为 Python 3.9+ 和 PyTorch 2.0+。
 
-要求 Python 3.9+ 和 PyTorch 2.0+，不依赖特定框架的模型包。
+```bash
+python -m pip install .
+```
 
 ## 最小接入示例
 
-调用方提供 Router 和专家计算函数。以下示例在本地执行，并计算输入、Router 和专家参数的梯度：
+示例在本地 CPU 上运行，无需初始化分布式环境。路由器为每个 token 从 4 个专家中选出 2 个。`num_chunks=2` 将 7 个 token 连续切为两块，分别包含 4 个和 3 个 token。
 
 ```python
 import torch
 
 from chunk_moe import chunk_moe_forward
 
+torch.manual_seed(0)
 hidden_states = torch.randn(7, 8, requires_grad=True)
 router_weight = torch.nn.Parameter(torch.randn(4, 8))
 expert_weights = torch.nn.Parameter(torch.randn(4, 8, 8))
@@ -58,52 +45,60 @@ output = chunk_moe_forward(
     num_chunks=2,
 )
 output.square().mean().backward()
-```
 
-API 接受 `[T, H]` 和 `[B, S, H]` 输入，并保持输出形状不变。Router 在展平后的完整本地输入上只执行一次。使用专家并行时，通过 `ep_group` 传入进程组，并提供当前 rank 持有的专家。
+assert output.shape == hidden_states.shape
+assert all(t.grad is not None for t in (hidden_states, router_weight, expert_weights))
+```
 
 ## 参数
 
-| 参数 | 含义 |
-| --- | --- |
-| `num_chunks` | 固定 Chunk 数，必要时包含末尾空 Chunk。`0` 表示不按固定数量分块。 |
-| `chunk_size` | 每个 Chunk 的最大 token 数。所有 rank 对齐集合通信调用次数。 |
-| `recompute` | 反向时重计算独立 pair，默认关闭。 |
-| `use_fused_permute` | 默认开启。NPU 上未限制路由容量的非空块可使用融合置换与还原。 |
-| `ep_group` | Torch distributed 专家并行进程组，`None` 表示 EP=1。 |
-| `chunk_layout` | 默认 `"contiguous"`。固定块数时支持交错布局 `"striped"` 和按 rank 轮转的 `"rotated"`。两块时可用 `"adaptive"` 比较路由计数，并可能选择整批执行。 |
-| `capacity_factor` | 默认 `None`，保留全部路由。设为正数后，每个来源 rank 在分块前按权重为各专家保留容量内的路由。 |
-| `padded_exchange` | 将 peer 分片补齐至相同宽度后执行等长 AllToAll，默认关闭。 |
-| `alternate_ep_group` | 等长通信时供奇数编号块使用的可选进程组。两个组的后端及有序成员须一致，配合自动反向调度使用。 |
-| `explicit_backward` | 在 NCCL/HCCL 上成对调度逆向通信，默认关闭。要求固定两块、关闭 pair 重计算且使用非自适应布局。 |
+`chunk_moe_forward` 接收形状为 `[T, H]` 或 `[B, S, H]` 的 `hidden_states`，返回相同形状的张量。其余参数均按关键字传入。三维输入会先展平，路由器接收 `T = B × S` 行。
 
-`num_chunks` 和 `chunk_size` 互斥。两者均为零时，整个 MoE 层作为单个 Chunk 执行。建议从 N=2 开始；继续增加 N 可能因索引、调度和显存开销抵消通信收益。
+`H` 是隐藏维度，`K` 是每个 token 选中的专家数，`R` 是当前 rank 在一个块内收到的路由行数。
+
+| 必填关键字参数 | 约定 |
+| --- | --- |
+| `router_fn` | 接收 `[T, H]`，依次返回全局专家 ID（`int32` 或 `int64`）和路由权重。两者形状均为 `[T, K]`，与输入在同一设备上，且 `K > 0`。 |
+| `expert_fn` | 接收 `[R, H]` 的输入和 `[R]` 的本地专家 ID（从 0 开始）。按原行序返回 `[R, H]`，需支持 `R=0`。 |
+| `local_expert_count` | 每个 EP rank 持有的专家数，取正整数。 |
+
+`num_chunks` 和 `chunk_size` 均为非负整数，最多一个大于零。默认两者均为零，整批作为一个块执行。
+
+| 可选关键字参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `ep_group` | `None` | 默认在本地执行（EP=1）。跨 rank 路由时传入进程组。NCCL 和 HCCL 使用异步交换，其他后端使用同步交换。 |
+| `num_chunks` | `0` | 指定块数，必要时保留空块。 |
+| `chunk_size` | `0` | 限制每块的 token 数，块数较少的 rank 用空块补齐。 |
+| `recompute` | `False` | 相邻两块共用一个重计算区域，末尾落单的块独立成组。 |
+| `use_fused_permute` | `True` | 当 `capacity_factor=None` 时，NPU 上的非空本地块使用融合置换与还原。 |
+| `explicit_backward` | `False` | 在 NCCL/HCCL 上成对调度逆向通信。要求 `num_chunks=2`、`recompute=False`、`alternate_ep_group=None`，且布局不能为 `"adaptive"`。 |
+| `chunk_layout` | `"contiguous"` | `"striped"` 和 `"rotated"` 要求 `num_chunks` 为正整数。`"adaptive"` 要求 `num_chunks=2`，可回退到整批执行。 |
+| `capacity_factor` | `None` | 默认保留全部路由。设为有限正数后，限制各来源 rank 发往每个专家的路由数，优先保留高权重路由。 |
+| `padded_exchange` | `False` | 将各通信分片补齐至相同长度后执行 AllToAll。 |
+| `alternate_ep_group` | `None` | 为奇数编号块指定第二个 EP 组。要求传入 `ep_group`，设置 `padded_exchange=True`、`explicit_backward=False`。两组的后端及 rank 顺序须一致。 |
 
 ## 验证
 
-使用 `pip install -e '.[test]'` 安装开发依赖。
+本地测试以直接执行整批计算为参考，比较输出和梯度。双进程检查以单块 EP 路径为参考，默认使用 CPU/Gloo。
 
 ```bash
-pytest -q
-
-# 可选的双 rank 数值检查，不是训练任务。
+python -m pip install -e '.[test]'
+python -m pytest -q
 torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
+```
 
-# 在 Ascend 上通过环境变量选择设备和后端。
+在有两张可用 Ascend NPU 的环境中，安装 `torch_npu` 并配置 HCCL 后运行双卡检查。
+
+```bash
 CHUNK_MOE_DEVICE=npu torchrun --standalone --nproc_per_node=2 tests/distributed_check.py
 ```
 
-本地测试使用直接执行的完整 batch 实现作为参考，比较输出以及输入、Router、专家参数梯度。双 rank 检查以单 Chunk EP 路径为参考，覆盖不同 rank 的 token 数、空 Chunk、固定大小对齐、重计算和非法专家 ID。
-
 ## 文档
 
-- [算法与实现](docs/algorithm.md)
-- [接入约定](docs/integration.md)
-- [实测结果与限制](docs/chunk_moe.md)
-- [代码规范](docs/coding-style.md)
-- [贡献指南](CONTRIBUTING.md)
-
-HyperParallel 的生产集成在 [mindspore-ai/hyper-parallel#1833](https://github.com/mindspore-ai/hyper-parallel/pull/1833) 中独立开发。
+- [接入指南](docs/integration.md)介绍专家归属、路由容量和参数组合。
+- [算法说明](docs/algorithm.md)展示四块前向流水，并说明反向通信的时序。
+- [HyperParallel 性能报告](docs/chunk_moe.md)记录 Ascend 单层延迟和 Qwen3-30B-A3B 训练结果。
+- [贡献指南](CONTRIBUTING.md) · [代码规范](docs/coding-style.md)
 
 ## 许可证
 
